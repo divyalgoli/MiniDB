@@ -7,6 +7,8 @@ public enum TokenType {
     // Keywords
     CREATE,
     TABLE,
+    INDEX,
+    ON,
     INSERT,
     INTO,
     VALUES,

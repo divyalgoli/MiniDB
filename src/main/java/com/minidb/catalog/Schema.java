@@ -1,5 +1,6 @@
 package com.minidb.catalog;
 
+import com.minidb.common.Utf8Codec;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;

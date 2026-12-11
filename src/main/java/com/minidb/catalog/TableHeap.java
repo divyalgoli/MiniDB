@@ -1,6 +1,7 @@
 package com.minidb.catalog;
 
 import com.minidb.common.Constants;
+import com.minidb.common.PageOwnership;
 import com.minidb.common.RID;
 import com.minidb.storage.BufferPoolManager;
 import com.minidb.storage.Page;
@@ -30,7 +31,7 @@ public final class TableHeap implements Iterable<TableRecord> {
     private final BufferPoolManager bpm;
     private final Schema schema;
     private final int firstPageId;
-    private final PageOwnershipRegistry pageRegistry;
+    private final PageOwnership pageRegistry;
     private final Set<Integer> ownedPageIds;
     private final ReentrantLock tableLock = new ReentrantLock();
 
@@ -43,7 +44,7 @@ public final class TableHeap implements Iterable<TableRecord> {
             int firstPageId,
             int lastPageId,
             Set<Integer> ownedPageIds,
-            PageOwnershipRegistry pageRegistry
+            PageOwnership pageRegistry
     ) {
         this.bpm = bpm;
         this.schema = schema;
@@ -58,7 +59,7 @@ public final class TableHeap implements Iterable<TableRecord> {
         return create(bpm, schema, new PageOwnershipRegistry());
     }
 
-    static TableHeap create(BufferPoolManager bpm, Schema schema, PageOwnershipRegistry registry) throws IOException {
+    public static TableHeap create(BufferPoolManager bpm, Schema schema, PageOwnership registry) throws IOException {
         Objects.requireNonNull(bpm, "bpm must not be null");
         Objects.requireNonNull(schema, "schema must not be null");
         Objects.requireNonNull(registry, "registry must not be null");
@@ -67,7 +68,7 @@ public final class TableHeap implements Iterable<TableRecord> {
         int firstPageId = firstPage.getPageId();
         boolean claimed = false;
         try {
-            registry.claim(firstPageId);
+            registry.claimPage(firstPageId);
             claimed = true;
             firstPage.lockWrite();
             try {
@@ -78,7 +79,7 @@ public final class TableHeap implements Iterable<TableRecord> {
             return new TableHeap(bpm, schema, firstPageId, firstPageId, Set.of(firstPageId), registry);
         } catch (RuntimeException | Error ex) {
             if (claimed) {
-                registry.release(firstPageId);
+                registry.releasePage(firstPageId);
             }
             throw ex;
         } finally {
@@ -90,11 +91,11 @@ public final class TableHeap implements Iterable<TableRecord> {
         return open(bpm, schema, firstPageId, new PageOwnershipRegistry());
     }
 
-    static TableHeap open(
+    public static TableHeap open(
             BufferPoolManager bpm,
             Schema schema,
             int firstPageId,
-            PageOwnershipRegistry registry
+            PageOwnership registry
     ) throws IOException {
         Objects.requireNonNull(bpm, "bpm must not be null");
         Objects.requireNonNull(schema, "schema must not be null");
@@ -114,7 +115,7 @@ public final class TableHeap implements Iterable<TableRecord> {
             if (!visited.add(currentPageId)) {
                 throw new IllegalStateException("Cycle detected in table page chain at page " + currentPageId);
             }
-            registry.claim(currentPageId);
+            registry.claimPage(currentPageId);
 
             int nextPageId;
             Page page = bpm.fetchPage(currentPageId);
@@ -396,7 +397,7 @@ public final class TableHeap implements Iterable<TableRecord> {
         boolean claimed = false;
         int assignedSlot;
         try {
-            pageRegistry.claim(newPageId);
+            pageRegistry.claimPage(newPageId);
             claimed = true;
 
             newPage.lockWrite();
@@ -410,7 +411,7 @@ public final class TableHeap implements Iterable<TableRecord> {
             }
         } catch (RuntimeException | Error ex) {
             if (claimed) {
-                pageRegistry.release(newPageId);
+                pageRegistry.releasePage(newPageId);
             }
             throw ex;
         } finally {
@@ -437,7 +438,7 @@ public final class TableHeap implements Iterable<TableRecord> {
                 bpm.unpinPage(currentTailId, false);
             }
         } catch (IOException | RuntimeException | Error ex) {
-            pageRegistry.release(newPageId);
+            pageRegistry.releasePage(newPageId);
             throw ex;
         }
 

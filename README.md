@@ -25,8 +25,14 @@ MiniDB is an educational relational database management system built from scratc
 - `com.minidb.execution`: Volcano row `Operator`s (`SeqScanOperator`, `FilterOperator`, `ProjectOperator`), `StatementExecutor`s (`Insert`, `Update`, `Delete`, `CreateTable`), `ExpressionEvaluator` (SQL 3VL & checked arithmetic), `ExecutionEngine`, `Database`
 - `com.minidb.cli`: interactive `Repl` and `Main` entry point
 
+### Phase 5 — B+Tree Indexing & Query Optimizer
+- `com.minidb.common.PageOwnership`, `Utf8Codec`: shared page ownership interface and strict UTF-8 codec
+- `com.minidb.index`: `IndexKey`, `IndexEntry`, `IndexRange`, `BPlusTreePage`, `LeafPage`, `InternalPage`, `BPlusTree` (single-pin traversal supporting pool size `1`, byte-aware splits/merges/redistribution, `propagateSubtreeMinimumChange`, per-tree `ReentrantReadWriteLock`), `IndexMetadata`, `IndexInfo`, `IndexManager`
+- `com.minidb.sql`: `CREATE INDEX <name> ON <table> (<col>)` syntax support
+- `com.minidb.planner`: rule-based `Optimizer` rewriting eligible predicates into `IndexScanPlan` with residual filtering
+- `com.minidb.execution`: `IndexScanOperator`, `CreateIndexExecutor`, atomic table/index DML maintenance with fail-stop consistency, and per-table `ReentrantReadWriteLock` statement coordination
+
 ## Planned Roadmap
-- **Phase 5:** B+ Tree Indexing & Query Optimizer
 - **Phase 6:** Transactions, Write-Ahead Logging (WAL) & Crash Recovery
 - **Phase 7:** Graphical Database Interface
 
@@ -47,3 +53,4 @@ java -cp target/classes com.minidb.cli.Main minidb.db
 - [Slotted Pages & RID Technical Documentation](docs/slotted-page.md)
 - [Catalog, Tuples & TableHeap Technical Documentation](docs/catalog-and-tuples.md)
 - [SQL Frontend, Planner & Execution Documentation](docs/sql-execution.md)
+- [B+Tree Indexing & Query Optimizer Documentation](docs/btree-and-optimizer.md)

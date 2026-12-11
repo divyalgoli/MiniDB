@@ -15,6 +15,8 @@ public final class Tokenizer {
     private static final Map<String, TokenType> KEYWORDS = Map.ofEntries(
             Map.entry("CREATE", TokenType.CREATE),
             Map.entry("TABLE", TokenType.TABLE),
+            Map.entry("INDEX", TokenType.INDEX),
+            Map.entry("ON", TokenType.ON),
             Map.entry("INSERT", TokenType.INSERT),
             Map.entry("INTO", TokenType.INTO),
             Map.entry("VALUES", TokenType.VALUES),

@@ -78,4 +78,17 @@ class ParserTest {
         assertThrows(SqlParseException.class, () -> Parser.parseStatement("CREATE TABLE t (x VARCHAR(0))"));
         assertThrows(SqlParseException.class, () -> Parser.parseStatement("SELECT a FROM t; SELECT b FROM t"));
     }
+
+    @Test
+    void parsesCreateIndexAndRejectsMalformedVariants() {
+        Statement stmt = Parser.parseStatement("CREATE INDEX idx_age ON users (age);");
+        Statement.CreateIndexStmt createIdx = assertInstanceOf(Statement.CreateIndexStmt.class, stmt);
+        assertEquals("idx_age", createIdx.indexName());
+        assertEquals("users", createIdx.tableName());
+        assertEquals("age", createIdx.columnName());
+
+        assertThrows(SqlParseException.class, () -> Parser.parseStatement("CREATE INDEX idx ON users (a, b)"));
+        assertThrows(SqlParseException.class, () -> Parser.parseStatement("CREATE VIEW v"));
+        assertThrows(SqlParseException.class, () -> Parser.parseStatement("CREATE INDEX idx users (a)"));
+    }
 }

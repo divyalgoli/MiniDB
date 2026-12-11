@@ -8,6 +8,7 @@ import java.util.Objects;
  */
 public sealed interface Statement
         permits Statement.CreateTableStmt,
+        Statement.CreateIndexStmt,
         Statement.InsertStmt,
         Statement.SelectStmt,
         Statement.UpdateStmt,
@@ -31,6 +32,14 @@ public sealed interface Statement
         public CreateTableStmt {
             Objects.requireNonNull(tableName, "tableName must not be null");
             columns = List.copyOf(columns);
+        }
+    }
+
+    record CreateIndexStmt(String indexName, String tableName, String columnName) implements Statement {
+        public CreateIndexStmt {
+            Objects.requireNonNull(indexName, "indexName must not be null");
+            Objects.requireNonNull(tableName, "tableName must not be null");
+            Objects.requireNonNull(columnName, "columnName must not be null");
         }
     }
 

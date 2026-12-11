@@ -45,4 +45,16 @@ class TokenizerTest {
         assertThrows(SqlParseException.class, () -> Tokenizer.tokenize("SELECT @x"));
         assertThrows(SqlParseException.class, () -> Tokenizer.tokenize("SELECT !x"));
     }
+
+    @Test
+    void tokenizesIndexAndOnKeywords() {
+        List<Token> tokens = Tokenizer.tokenize("CREATE INDEX idx_users_id ON users (id);");
+        assertEquals(TokenType.CREATE, tokens.get(0).type());
+        assertEquals(TokenType.INDEX, tokens.get(1).type());
+        assertEquals(TokenType.IDENT, tokens.get(2).type());
+        assertEquals("idx_users_id", tokens.get(2).lexeme());
+        assertEquals(TokenType.ON, tokens.get(3).type());
+        assertEquals(TokenType.IDENT, tokens.get(4).type());
+        assertEquals("users", tokens.get(4).lexeme());
+    }
 }

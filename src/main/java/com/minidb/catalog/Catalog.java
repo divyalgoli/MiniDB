@@ -1,12 +1,12 @@
 package com.minidb.catalog;
 
+import com.minidb.common.PageOwnership;
 import com.minidb.storage.BufferPoolManager;
 import com.minidb.storage.DiskManager;
 import com.minidb.storage.Page;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -14,7 +14,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Persistent system catalog storing table definitions across database restarts using reserved
@@ -42,11 +44,22 @@ public final class Catalog {
     private static final int MAGIC = 0x4D494E49; // "MINI"
     private static final int FORMAT_VERSION = 1;
 
+    public record IndexHeaderState(int nextIndexId, int indexCatalogHeapFirstPageId, int indexCount) {
+    }
+
+    @FunctionalInterface
+    public interface CatalogAction<T> {
+        T run() throws IOException;
+    }
+
     private static final int MAGIC_OFFSET = 0;
     private static final int VERSION_OFFSET = 4;
     private static final int NEXT_TABLE_ID_OFFSET = 8;
     private static final int CATALOG_HEAP_FIRST_PAGE_OFFSET = 12;
     private static final int TABLE_COUNT_OFFSET = 16;
+    private static final int NEXT_INDEX_ID_OFFSET = 20;
+    private static final int INDEX_CATALOG_HEAP_FIRST_PAGE_OFFSET = 24;
+    private static final int INDEX_COUNT_OFFSET = 28;
 
     private final BufferPoolManager bpm;
     private final DiskManager diskManager;
@@ -54,10 +67,12 @@ public final class Catalog {
     private final TableHeap catalogHeap;
     private final Map<String, TableInfo> tablesByName = new LinkedHashMap<>();
     private final Map<Integer, TableInfo> tablesById = new HashMap<>();
+    private final ConcurrentHashMap<Integer, ReentrantReadWriteLock> tableStatementLocks = new ConcurrentHashMap<>();
     private final ReentrantLock catalogLock = new ReentrantLock();
 
     private int nextTableId;
     private int tableCount;
+    private IndexHeaderState indexHeaderState;
     private boolean unusable;
 
     private Catalog(
@@ -66,7 +81,8 @@ public final class Catalog {
             PageOwnershipRegistry pageRegistry,
             TableHeap catalogHeap,
             int nextTableId,
-            int tableCount
+            int tableCount,
+            IndexHeaderState indexHeaderState
     ) {
         this.bpm = bpm;
         this.diskManager = diskManager;
@@ -74,6 +90,7 @@ public final class Catalog {
         this.catalogHeap = catalogHeap;
         this.nextTableId = nextTableId;
         this.tableCount = tableCount;
+        this.indexHeaderState = indexHeaderState;
         this.unusable = false;
     }
 
@@ -103,7 +120,7 @@ public final class Catalog {
             bpm.unpinPage(metaPageId, false);
             throw new IllegalStateException("Expected catalog meta page ID 0, got " + metaPageId);
         }
-        registry.claim(CATALOG_META_PAGE_ID);
+        registry.claimPage(CATALOG_META_PAGE_ID);
         bpm.unpinPage(CATALOG_META_PAGE_ID, false);
 
         TableHeap catalogHeap = TableHeap.create(bpm, CATALOG_SCHEMA, registry);
@@ -111,7 +128,15 @@ public final class Catalog {
         bpm.flushAllPages();
         diskManager.flush();
 
-        return new Catalog(bpm, diskManager, registry, catalogHeap, 1, 0);
+        return new Catalog(
+                bpm,
+                diskManager,
+                registry,
+                catalogHeap,
+                1,
+                0,
+                new IndexHeaderState(0, 0, 0)
+        );
     }
 
     private static Catalog loadExistingCatalog(
@@ -119,11 +144,14 @@ public final class Catalog {
             DiskManager diskManager,
             PageOwnershipRegistry registry
     ) throws IOException {
-        registry.claim(CATALOG_META_PAGE_ID);
+        registry.claimPage(CATALOG_META_PAGE_ID);
 
         int headerNextTableId;
         int catalogHeapFirstPageId;
         int headerTableCount;
+        int headerNextIndexId;
+        int indexHeapFirstPageId;
+        int headerIndexCount;
 
         Page metaPage = bpm.fetchPage(CATALOG_META_PAGE_ID);
         try {
@@ -135,6 +163,9 @@ public final class Catalog {
                 headerNextTableId = buf.getInt(NEXT_TABLE_ID_OFFSET);
                 catalogHeapFirstPageId = buf.getInt(CATALOG_HEAP_FIRST_PAGE_OFFSET);
                 headerTableCount = buf.getInt(TABLE_COUNT_OFFSET);
+                headerNextIndexId = buf.getInt(NEXT_INDEX_ID_OFFSET);
+                indexHeapFirstPageId = buf.getInt(INDEX_CATALOG_HEAP_FIRST_PAGE_OFFSET);
+                headerIndexCount = buf.getInt(INDEX_COUNT_OFFSET);
 
                 if (magic != MAGIC) {
                     throw new IllegalStateException(
@@ -153,6 +184,19 @@ public final class Catalog {
                                     + ", tableCount=" + headerTableCount
                     );
                 }
+                boolean uninitializedIndexes = headerNextIndexId == 0
+                        && indexHeapFirstPageId == 0
+                        && headerIndexCount == 0;
+                boolean validIndexes = headerNextIndexId >= 1
+                        && indexHeapFirstPageId >= 1
+                        && headerIndexCount >= 0;
+                if (!uninitializedIndexes && !validIndexes) {
+                    throw new IllegalStateException(
+                            "Corrupted catalog index header counters: nextIndexId=" + headerNextIndexId
+                                    + ", indexCatalogHeapFirstPageId=" + indexHeapFirstPageId
+                                    + ", indexCount=" + headerIndexCount
+                    );
+                }
             } finally {
                 metaPage.unlockRead();
             }
@@ -165,7 +209,13 @@ public final class Catalog {
         List<TableRecord> records = catalogHeap.scanAll();
 
         Catalog catalog = new Catalog(
-                bpm, diskManager, registry, catalogHeap, headerNextTableId, headerTableCount
+                bpm,
+                diskManager,
+                registry,
+                catalogHeap,
+                headerNextTableId,
+                headerTableCount,
+                new IndexHeaderState(headerNextIndexId, indexHeapFirstPageId, headerIndexCount)
         );
 
         for (TableRecord record : records) {
@@ -193,6 +243,7 @@ public final class Catalog {
             TableInfo info = new TableInfo(meta, userHeap);
             catalog.tablesByName.put(normalizedName, info);
             catalog.tablesById.put(meta.tableId(), info);
+            catalog.tableStatementLocks.put(meta.tableId(), new ReentrantReadWriteLock());
         }
 
         if (catalog.tablesById.size() != headerTableCount) {
@@ -256,6 +307,7 @@ public final class Catalog {
             TableInfo info = new TableInfo(persistedMeta, userHeap);
             tablesByName.put(normalizedName, info);
             tablesById.put(persistedMeta.tableId(), info);
+            tableStatementLocks.put(persistedMeta.tableId(), new ReentrantReadWriteLock());
             nextTableId++;
             tableCount++;
             return info;
@@ -324,6 +376,94 @@ public final class Catalog {
         catalogLock.lock();
         try {
             return unusable;
+        } finally {
+            catalogLock.unlock();
+        }
+    }
+
+    /**
+     * Returns the per-table statement coordination {@link ReentrantReadWriteLock} without
+     * acquiring {@code catalogLock}, preserving lock-order rules for statement execution.
+     */
+    public ReentrantReadWriteLock getTableStatementLock(int tableId) {
+        ReentrantReadWriteLock lock = tableStatementLocks.get(tableId);
+        if (lock == null) {
+            throw new IllegalArgumentException("No statement lock registered for tableId=" + tableId);
+        }
+        return lock;
+    }
+
+    public PageOwnership getPageOwnership() {
+        return pageRegistry;
+    }
+
+    public BufferPoolManager getBufferPoolManager() {
+        return bpm;
+    }
+
+    public DiskManager getDiskManager() {
+        return diskManager;
+    }
+
+    public IndexHeaderState getIndexHeaderState() {
+        catalogLock.lock();
+        try {
+            ensureUsable();
+            return indexHeaderState;
+        } finally {
+            catalogLock.unlock();
+        }
+    }
+
+    public void updateIndexHeaderState(
+            int nextIndexId,
+            int indexCatalogHeapFirstPageId,
+            int indexCount
+    ) throws IOException {
+        catalogLock.lock();
+        try {
+            ensureUsable();
+            Page metaPage = bpm.fetchPage(CATALOG_META_PAGE_ID);
+            try {
+                metaPage.lockWrite();
+                try {
+                    ByteBuffer buf = metaPage.asByteBuffer();
+                    buf.putInt(NEXT_INDEX_ID_OFFSET, nextIndexId);
+                    buf.putInt(INDEX_CATALOG_HEAP_FIRST_PAGE_OFFSET, indexCatalogHeapFirstPageId);
+                    buf.putInt(INDEX_COUNT_OFFSET, indexCount);
+                    metaPage.markDirty();
+                } finally {
+                    metaPage.unlockWrite();
+                }
+            } finally {
+                bpm.unpinPage(CATALOG_META_PAGE_ID, false);
+            }
+            bpm.flushPage(CATALOG_META_PAGE_ID);
+            diskManager.flush();
+            this.indexHeaderState = new IndexHeaderState(nextIndexId, indexCatalogHeapFirstPageId, indexCount);
+        } catch (IOException | RuntimeException ex) {
+            this.unusable = true;
+            throw ex;
+        } finally {
+            catalogLock.unlock();
+        }
+    }
+
+    public void markUnusable() {
+        catalogLock.lock();
+        try {
+            this.unusable = true;
+        } finally {
+            catalogLock.unlock();
+        }
+    }
+
+    public <T> T withCatalogLock(CatalogAction<T> action) throws IOException {
+        Objects.requireNonNull(action, "action must not be null");
+        catalogLock.lock();
+        try {
+            ensureUsable();
+            return action.run();
         } finally {
             catalogLock.unlock();
         }

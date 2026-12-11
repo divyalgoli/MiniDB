@@ -7,6 +7,11 @@ import com.minidb.catalog.Schema;
 import com.minidb.catalog.TableInfo;
 import com.minidb.catalog.TableMetadata;
 import com.minidb.catalog.Value;
+import com.minidb.common.Utf8Codec;
+import com.minidb.index.IndexInfo;
+import com.minidb.index.IndexKey;
+import com.minidb.index.IndexManager;
+import com.minidb.index.IndexMetadata;
 import com.minidb.sql.Expression;
 import com.minidb.sql.SqlType;
 import com.minidb.sql.Statement;
@@ -28,17 +33,26 @@ import java.util.Set;
 public final class Planner {
 
     public PhysicalPlan plan(Statement statement, Catalog catalog) {
+        return plan(statement, catalog, null);
+    }
+
+    public PhysicalPlan plan(Statement statement, Catalog catalog, IndexManager indexManager) {
         Objects.requireNonNull(statement, "statement must not be null");
         Objects.requireNonNull(catalog, "catalog must not be null");
-        LogicalPlan logical = planLogical(statement, catalog);
-        return planPhysical(logical);
+        LogicalPlan logical = planLogical(statement, catalog, indexManager);
+        return Optimizer.optimize(logical, indexManager);
     }
 
     public LogicalPlan planLogical(Statement statement, Catalog catalog) {
+        return planLogical(statement, catalog, null);
+    }
+
+    public LogicalPlan planLogical(Statement statement, Catalog catalog, IndexManager indexManager) {
         Objects.requireNonNull(statement, "statement must not be null");
         Objects.requireNonNull(catalog, "catalog must not be null");
         return switch (statement) {
             case Statement.CreateTableStmt create -> planCreateTable(create, catalog);
+            case Statement.CreateIndexStmt createIdx -> planCreateIndex(createIdx, catalog, indexManager);
             case Statement.InsertStmt insert -> planInsert(insert, catalog);
             case Statement.SelectStmt select -> planSelect(select, catalog);
             case Statement.UpdateStmt update -> planUpdate(update, catalog);
@@ -47,31 +61,53 @@ public final class Planner {
     }
 
     public PhysicalPlan planPhysical(LogicalPlan logical) {
-        Objects.requireNonNull(logical, "logical plan must not be null");
-        return switch (logical) {
-            case LogicalPlan.LogicalCreateTable create ->
-                    new PhysicalPlan.CreateTablePlan(create.tableName(), create.schema());
-            case LogicalPlan.LogicalInsert insert ->
-                    new PhysicalPlan.InsertPlan(insert.table(), insert.rows());
-            case LogicalPlan.LogicalSeqScan scan ->
-                    new PhysicalPlan.SeqScanPlan(scan.table());
-            case LogicalPlan.LogicalFilter filter ->
-                    new PhysicalPlan.FilterPlan(planPhysical(filter.child()), filter.predicate());
-            case LogicalPlan.LogicalProject project ->
-                    new PhysicalPlan.ProjectPlan(
-                            planPhysical(project.child()),
-                            project.outputSchema(),
-                            project.projections()
+        return Optimizer.optimize(logical, null);
+    }
+
+    private LogicalPlan planCreateIndex(
+            Statement.CreateIndexStmt stmt,
+            Catalog catalog,
+            IndexManager indexManager
+    ) {
+        if (stmt.indexName().isBlank()) {
+            throw new PlanningException("Index name must not be blank");
+        }
+        try {
+            byte[] nameBytes = Utf8Codec.encode(stmt.indexName());
+            if (nameBytes.length > IndexMetadata.MAX_INDEX_NAME_BYTES) {
+                throw new PlanningException(
+                        "Index name exceeds " + IndexMetadata.MAX_INDEX_NAME_BYTES + " UTF-8 bytes"
+                );
+            }
+        } catch (IllegalArgumentException ex) {
+            throw new PlanningException("Invalid index name: " + ex.getMessage(), ex);
+        }
+
+        TableInfo table = requireTable(catalog, stmt.tableName());
+        int colIdx = resolveColumnIndex(table.schema(), stmt.columnName(), stmt.tableName());
+        Column col = table.schema().getColumn(colIdx);
+        if (col.type() == DataType.VARCHAR && col.maxLength() > IndexKey.MAX_INDEX_KEY_BYTES) {
+            throw new PlanningException(
+                    "Cannot index VARCHAR(" + col.maxLength() + ") column '" + col.name()
+                            + "': exceeds MAX_INDEX_KEY_BYTES (" + IndexKey.MAX_INDEX_KEY_BYTES + ")"
+            );
+        }
+
+        if (indexManager != null) {
+            indexManager.ensureTableConsistent(table.tableId());
+            if (indexManager.getIndex(stmt.indexName()).isPresent()) {
+                throw new PlanningException("Index already exists: " + stmt.indexName());
+            }
+            for (IndexInfo existing : indexManager.getUsableIndexesForTable(table.tableId())) {
+                if (existing.columnIndex() == colIdx) {
+                    throw new PlanningException(
+                            "An index already exists on " + table.name() + "(" + col.name() + ")"
                     );
-            case LogicalPlan.LogicalUpdate update ->
-                    new PhysicalPlan.UpdatePlan(
-                            update.table(),
-                            planPhysical(update.child()),
-                            update.assignments()
-                    );
-            case LogicalPlan.LogicalDelete delete ->
-                    new PhysicalPlan.DeletePlan(delete.table(), planPhysical(delete.child()));
-        };
+                }
+            }
+        }
+
+        return new LogicalPlan.LogicalCreateIndex(stmt.indexName(), table, colIdx);
     }
 
     private LogicalPlan planCreateTable(Statement.CreateTableStmt stmt, Catalog catalog) {

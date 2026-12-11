@@ -1,17 +1,20 @@
 package com.minidb.catalog;
 
+import com.minidb.common.PageOwnership;
+
 import java.util.HashSet;
 import java.util.Set;
 
 /**
- * Shared physical page ownership registry ensuring Page 0, the catalog heap, and every
- * user table heap claim disjoint physical page IDs.
+ * Shared physical page ownership registry ensuring Page 0, catalog heaps, user table heaps,
+ * and B+Tree index pages claim disjoint physical page IDs.
  */
-final class PageOwnershipRegistry {
+final class PageOwnershipRegistry implements PageOwnership {
 
     private final Set<Integer> claimedPages = new HashSet<>();
 
-    synchronized void claim(int pageId) {
+    @Override
+    public synchronized void claimPage(int pageId) {
         if (pageId < 0) {
             throw new IllegalArgumentException("pageId must be >= 0, got " + pageId);
         }
@@ -20,11 +23,13 @@ final class PageOwnershipRegistry {
         }
     }
 
-    synchronized void release(int pageId) {
+    @Override
+    public synchronized void releasePage(int pageId) {
         claimedPages.remove(pageId);
     }
 
-    synchronized boolean isClaimed(int pageId) {
+    @Override
+    public synchronized boolean ownsPage(int pageId) {
         return claimedPages.contains(pageId);
     }
 }

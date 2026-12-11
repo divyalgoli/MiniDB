@@ -63,7 +63,7 @@ public final class Parser {
     private Statement parseSingleStatement() {
         Token t = peek();
         return switch (t.type()) {
-            case CREATE -> parseCreateTable();
+            case CREATE -> parseCreate();
             case INSERT -> parseInsert();
             case SELECT -> parseSelect();
             case UPDATE -> parseUpdate();
@@ -72,9 +72,18 @@ public final class Parser {
         };
     }
 
-    private Statement.CreateTableStmt parseCreateTable() {
+    private Statement parseCreate() {
         expect(TokenType.CREATE, "Expected CREATE");
-        expect(TokenType.TABLE, "Expected TABLE");
+        if (match(TokenType.TABLE)) {
+            return parseCreateTableBody();
+        }
+        if (match(TokenType.INDEX)) {
+            return parseCreateIndexBody();
+        }
+        throw error("Expected TABLE or INDEX after CREATE", peek());
+    }
+
+    private Statement.CreateTableStmt parseCreateTableBody() {
         String tableName = expectIdentifier("Expected table name");
         expect(TokenType.LPAREN, "Expected '('");
 
@@ -85,6 +94,16 @@ public final class Parser {
 
         expect(TokenType.RPAREN, "Expected ')'");
         return new Statement.CreateTableStmt(tableName, cols);
+    }
+
+    private Statement.CreateIndexStmt parseCreateIndexBody() {
+        String indexName = expectIdentifier("Expected index name");
+        expect(TokenType.ON, "Expected ON");
+        String tableName = expectIdentifier("Expected table name");
+        expect(TokenType.LPAREN, "Expected '('");
+        String columnName = expectIdentifier("Expected column name");
+        expect(TokenType.RPAREN, "Expected ')'");
+        return new Statement.CreateIndexStmt(indexName, tableName, columnName);
     }
 
     private Statement.ColumnDef parseColumnDef() {

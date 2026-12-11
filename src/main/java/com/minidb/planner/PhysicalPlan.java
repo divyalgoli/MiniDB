@@ -2,22 +2,37 @@ package com.minidb.planner;
 
 import com.minidb.catalog.Schema;
 import com.minidb.catalog.TableInfo;
+import com.minidb.index.IndexInfo;
+import com.minidb.index.IndexRange;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Sealed physical query plan hierarchy consumed by the execution engine.
  */
 public sealed interface PhysicalPlan
         permits PhysicalPlan.CreateTablePlan,
+        PhysicalPlan.CreateIndexPlan,
         PhysicalPlan.InsertPlan,
         PhysicalPlan.SeqScanPlan,
+        PhysicalPlan.IndexScanPlan,
         PhysicalPlan.FilterPlan,
         PhysicalPlan.ProjectPlan,
         PhysicalPlan.UpdatePlan,
         PhysicalPlan.DeletePlan {
 
     record CreateTablePlan(String tableName, Schema schema) implements PhysicalPlan {
+    }
+
+    record CreateIndexPlan(String indexName, TableInfo table, int columnIndex) implements PhysicalPlan {
+        public CreateIndexPlan {
+            Objects.requireNonNull(indexName, "indexName must not be null");
+            Objects.requireNonNull(table, "table must not be null");
+            if (columnIndex < 0) {
+                throw new IllegalArgumentException("columnIndex must be >= 0");
+            }
+        }
     }
 
     record InsertPlan(TableInfo table, List<List<BoundExpression>> rows) implements PhysicalPlan {
@@ -27,6 +42,14 @@ public sealed interface PhysicalPlan
     }
 
     record SeqScanPlan(TableInfo table) implements PhysicalPlan {
+    }
+
+    record IndexScanPlan(TableInfo table, IndexInfo index, IndexRange range) implements PhysicalPlan {
+        public IndexScanPlan {
+            Objects.requireNonNull(table, "table must not be null");
+            Objects.requireNonNull(index, "index must not be null");
+            Objects.requireNonNull(range, "range must not be null");
+        }
     }
 
     record FilterPlan(PhysicalPlan child, BoundExpression predicate) implements PhysicalPlan {

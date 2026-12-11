@@ -1,4 +1,4 @@
-package com.minidb.catalog;
+package com.minidb.common;
 
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
@@ -12,12 +12,12 @@ import java.util.Objects;
 /**
  * Strict UTF-8 encoder and decoder that fails fast on invalid surrogate pairs or malformed byte sequences.
  */
-final class Utf8Codec {
+public final class Utf8Codec {
 
     private Utf8Codec() {
     }
 
-    static byte[] encode(String text) {
+    public static byte[] encode(String text) {
         Objects.requireNonNull(text, "text must not be null");
         CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
@@ -32,7 +32,7 @@ final class Utf8Codec {
         }
     }
 
-    static String decode(byte[] bytes) {
+    public static String decode(byte[] bytes) {
         Objects.requireNonNull(bytes, "bytes must not be null");
         CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)

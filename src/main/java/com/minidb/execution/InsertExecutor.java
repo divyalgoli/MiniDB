@@ -4,6 +4,8 @@ import com.minidb.catalog.Schema;
 import com.minidb.catalog.TableHeap;
 import com.minidb.catalog.Tuple;
 import com.minidb.catalog.Value;
+import com.minidb.common.RID;
+import com.minidb.index.IndexManager;
 import com.minidb.planner.BoundExpression;
 import com.minidb.planner.PhysicalPlan;
 
@@ -13,18 +15,26 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Executes {@link PhysicalPlan.InsertPlan}, validating all materialized tuples before writing.
+ * Executes {@link PhysicalPlan.InsertPlan}, validating all materialized tuples before writing
+ * and maintaining any B+Tree indexes on the target table.
  */
 final class InsertExecutor implements StatementExecutor {
 
     private final PhysicalPlan.InsertPlan plan;
+    private final IndexManager indexManager;
 
-    InsertExecutor(PhysicalPlan.InsertPlan plan) {
+    InsertExecutor(PhysicalPlan.InsertPlan plan, IndexManager indexManager) {
         this.plan = Objects.requireNonNull(plan, "plan must not be null");
+        this.indexManager = indexManager;
     }
 
     @Override
     public UpdateResult execute() throws IOException {
+        int tableId = plan.table().tableId();
+        if (indexManager != null) {
+            indexManager.ensureTableConsistent(tableId);
+        }
+
         TableHeap tableHeap = plan.table().tableHeap();
         Schema schema = plan.table().schema();
         List<Tuple> tuplesToInsert = new ArrayList<>(plan.rows().size());
@@ -42,7 +52,10 @@ final class InsertExecutor implements StatementExecutor {
         }
 
         for (Tuple tuple : tuplesToInsert) {
-            tableHeap.insertTuple(tuple);
+            RID rid = tableHeap.insertTuple(tuple);
+            if (indexManager != null) {
+                indexManager.onInsert(tableId, rid, tuple);
+            }
         }
         return new UpdateResult(tuplesToInsert.size());
     }

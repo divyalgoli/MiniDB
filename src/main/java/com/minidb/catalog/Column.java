@@ -1,6 +1,7 @@
 package com.minidb.catalog;
 
 import com.minidb.common.Constants;
+import com.minidb.common.Utf8Codec;
 
 import java.util.Locale;
 import java.util.Objects;
