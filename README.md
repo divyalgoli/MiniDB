@@ -8,18 +8,23 @@ MiniDB is an educational relational database management system built from scratc
 - **Testing:** JUnit 5 (`junit-jupiter`)
 - **Version Control:** Git
 
-## Implemented So Far (Phase 1)
+## Implemented So Far
+### Phase 1 — Persistent Disk Storage
 - Standard Maven layout and JUnit 5 test setup (`pom.xml`)
 - Global storage constants (`com.minidb.common.Constants` — `PAGE_SIZE = 4096`, `INVALID_PAGE_ID = -1`)
-- `com.minidb.storage.DiskManager` backed by `java.nio.channels.FileChannel` and `java.nio.ByteBuffer`:
-  - Sequential 4096-byte page allocation with zero-initialization
-  - Positional page reads and writes (`offset = (long) pageId * 4096`)
-  - Explicit OS flush (`channel.force(true)`)
-  - Alignment validation on reopen and boundary checks on page IDs and buffers
-- Automated JUnit 5 tests for page allocation, binary round-trips, reopen persistence, boundary errors, and unaligned file detection
+- `com.minidb.storage.DiskManager` backed by `FileChannel` and `ByteBuffer` for sequential page allocation, positional reads/writes, OS `force(true)` flushing, and `.db` alignment verification
+
+### Phase 2 — Buffer Pool & Slotted Pages
+- `com.minidb.common.RID` immutable `(pageId, slotId)` identifier with non-negative validation
+- `com.minidb.storage.Page` 4096-byte buffer frame with `ReentrantReadWriteLock`, pin count, and write-lock-checked `markDirty()`
+- `com.minidb.storage.LruReplacer` for O(1) LRU eviction tracking with non-mutating `peekVictim()`
+- `com.minidb.storage.BufferPoolManager` and `BufferPoolFullException`:
+  - Failure-safe staging reads and dirty-victim eviction preserving exact LRU ordering on failure
+  - Read-latch-protected page flushing (`flushPage`, `flushAllPages`)
+  - Lifecycle checks (refuses close while pinned, flushes before closing, retryable on `IOException`, idempotent close, caller retains `DiskManager` ownership)
+- `com.minidb.storage.SlottedPage` 4096-byte little-endian slotted layout with 16-byte header, 8-byte slot entries, canonical tombstones (`offset = 0`, `length = -1`), dynamic free-space tracking, temporary-buffer compaction, atomic `updateRecord`, and corruption validation
 
 ## Planned Roadmap
-- **Phase 2:** Buffer Pool Manager & Slotted Pages
 - **Phase 3:** Data Types, Schema, TableHeap & Persistent Catalog
 - **Phase 4:** SQL Tokenizer, Recursive-Descent Parser, Basic Planner & Volcano Execution Engine
 - **Phase 5:** B+ Tree Indexing & Query Optimizer
@@ -33,19 +38,35 @@ MiniDB/
 ├── pom.xml
 ├── README.md
 ├── docs/
-│   └── disk-manager.md
+│   ├── disk-manager.md
+│   ├── buffer-pool.md
+│   └── slotted-page.md
 └── src/
     ├── main/java/com/minidb/
-    │   ├── common/Constants.java
-    │   └── storage/DiskManager.java
+    │   ├── common/
+    │   │   ├── Constants.java
+    │   │   └── RID.java
+    │   └── storage/
+    │       ├── BufferPoolFullException.java
+    │       ├── BufferPoolManager.java
+    │       ├── DiskManager.java
+    │       ├── LruReplacer.java
+    │       ├── Page.java
+    │       └── SlottedPage.java
     └── test/java/com/minidb/
-        └── storage/DiskManagerTest.java
+        └── storage/
+            ├── BufferPoolManagerTest.java
+            ├── DiskManagerTest.java
+            ├── LruReplacerTest.java
+            └── SlottedPageTest.java
 ```
 
 ## Build & Test
 ```bash
-mvn test
+mvn clean test
 ```
 
 ## Documentation
 - [DiskManager Technical Documentation](docs/disk-manager.md)
+- [Buffer Pool Manager Technical Documentation](docs/buffer-pool.md)
+- [Slotted Pages & RID Technical Documentation](docs/slotted-page.md)
