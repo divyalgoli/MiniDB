@@ -22,6 +22,12 @@ public final class TransactionManager {
         T run() throws IOException;
     }
 
+    /** Returns the LSN unboxed, so nothing allocates between an append and {@code lastLSN}. */
+    @FunctionalInterface
+    private interface LsnAppend {
+        long run() throws IOException;
+    }
+
     private static final class InvalidSavepointException extends RuntimeException {
         private InvalidSavepointException(String message) {
             super(message);
@@ -74,7 +80,7 @@ public final class TransactionManager {
             long beginLsn;
             try {
                 beginLsn = logManager.appendBegin(rawId);
-            } catch (IOException | RuntimeException ex) {
+            } catch (IOException | RuntimeException | Error ex) {
                 if (logManager.isUnusable()) {
                     this.failStop = true;
                 }
@@ -187,6 +193,11 @@ public final class TransactionManager {
                         this.failStop = true;
                         throw txEndEx;
                     }
+                } catch (Error txEndError) {
+                    if (logManager.isUnusable()) {
+                        this.failStop = true;
+                    }
+                    throw txEndError;
                 }
             }
         } finally {
@@ -302,7 +313,7 @@ public final class TransactionManager {
         ));
     }
 
-    private long appendTxWalRecord(Transaction tx, WalOperation<Long> appendOp) throws IOException {
+    private long appendTxWalRecord(Transaction tx, LsnAppend appendOp) throws IOException {
         requireOwnedActiveTransaction(tx);
         checkpointBarrier.readLock().lock();
         try {
@@ -319,6 +330,29 @@ public final class TransactionManager {
         } finally {
             checkpointBarrier.readLock().unlock();
         }
+    }
+
+    /**
+     * Fail-stops the manager when a logged page change could not be installed. The transaction
+     * becomes {@link TransactionState#IN_DOUBT} and leaves this thread, while its registration and
+     * Strict 2PL locks are retained. Call it before releasing the checkpoint barrier.
+     *
+     * <p>This does not require the manager or log to be operational.
+     *
+     * @throws TransactionException if this thread does not hold the checkpoint read barrier, or
+     *                              {@code tx} is not its ACTIVE transaction; nothing changes
+     */
+    void failStopAfterLoggedMutation(Transaction tx) {
+        Objects.requireNonNull(tx, "tx must not be null");
+        if (checkpointBarrier.getReadHoldCount() == 0) {
+            throw new TransactionException(
+                    "Cannot fail-stop " + tx.getId() + " without holding the checkpoint read barrier");
+        }
+        if (currentSessionTx.get() != tx || tx.getState() != TransactionState.ACTIVE) {
+            throw new TransactionException(
+                    "Transaction " + tx.getId() + " is not the ACTIVE transaction of the current thread");
+        }
+        markInDoubtAndFailStop(tx);
     }
 
     public <T> T withCheckpointReadLock(WalOperation<T> operation) throws IOException {

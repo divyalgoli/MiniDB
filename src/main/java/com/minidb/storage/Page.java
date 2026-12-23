@@ -5,6 +5,7 @@ import com.minidb.common.Constants;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -24,7 +25,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  */
 public final class Page {
 
-    private final byte[] data = new byte[Constants.PAGE_SIZE];
+    private volatile byte[] data = new byte[Constants.PAGE_SIZE];
     private final ReentrantReadWriteLock latch = new ReentrantReadWriteLock();
 
     private int pageId = Constants.INVALID_PAGE_ID;
@@ -88,19 +89,74 @@ public final class Page {
     }
 
     /**
-     * Returns the backing 4096-byte array for this frame.
-     * Callers must hold {@link #lockRead()} or {@link #lockWrite()} when accessing it.
+     * Returns the backing 4096-byte array of this page.
+     *
+     * <p>Access it only while holding {@link #lockRead()} or {@link #lockWrite()}. The reference
+     * is valid only until the latch is released or {@link #installImage} replaces the image,
+     * whichever comes first. Do not retain it; obtain it again after reacquiring the latch.
      */
     public byte[] getData() {
         return data;
     }
 
     /**
-     * Returns a fresh little-endian {@link ByteBuffer} view over this frame's data.
-     * Callers must hold {@link #lockRead()} or {@link #lockWrite()} when accessing it.
+     * Returns a fresh little-endian {@link ByteBuffer} view over this page's current image.
+     *
+     * <p>Access it only while holding {@link #lockRead()} or {@link #lockWrite()}. The view is
+     * valid only until the latch is released or {@link #installImage} replaces the image,
+     * whichever comes first. Do not retain it; obtain it again after reacquiring the latch.
      */
     public ByteBuffer asByteBuffer() {
         return ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    /**
+     * Returns an independent copy of this page: its own 4096-byte array and the same page ID,
+     * unpinned, clean, unlatched and without a {@code pageLSN}. The copy belongs to no buffer
+     * pool and must never be passed to one.
+     *
+     * @throws IllegalStateException if the current thread does not hold {@link #lockWrite()}
+     */
+    public Page detachedCopy() {
+        if (!latch.isWriteLockedByCurrentThread()) {
+            throw new IllegalStateException("Caller must hold the page write lock before calling detachedCopy()");
+        }
+        Page copy = new Page();
+        System.arraycopy(data, 0, copy.data, 0, Constants.PAGE_SIZE);
+        copy.pageId = pageId;
+        return copy;
+    }
+
+    /**
+     * Replaces this page's image by reference, advances {@code pageLSN} and marks the page dirty.
+     * Every check runs before any field changes, and no bytes are copied.
+     *
+     * <p>The caller transfers exclusive ownership of {@code image} and must not read, write or
+     * retain it afterwards. Only direct aliasing of the current array can be detected.
+     *
+     * @throws IllegalStateException    if the current thread does not hold {@link #lockWrite()}
+     * @throws NullPointerException     if {@code image} is null
+     * @throws IllegalArgumentException if {@code image} is not 4096 bytes, is the current array,
+     *                                  or {@code lsn} is not positive and above {@code pageLSN}
+     */
+    public void installImage(byte[] image, long lsn) {
+        if (!latch.isWriteLockedByCurrentThread()) {
+            throw new IllegalStateException("Caller must hold the page write lock before calling installImage()");
+        }
+        Objects.requireNonNull(image, "image must not be null");
+        if (image.length != Constants.PAGE_SIZE) {
+            throw new IllegalArgumentException(
+                    "image must be " + Constants.PAGE_SIZE + " bytes, got " + image.length);
+        }
+        if (image == data) {
+            throw new IllegalArgumentException("image must not be the current backing array");
+        }
+        if (lsn <= Constants.INVALID_LSN || lsn <= pageLSN) {
+            throw new IllegalArgumentException("lsn must be positive and above pageLSN " + pageLSN + ", got " + lsn);
+        }
+        this.data = image;
+        this.pageLSN = lsn;
+        this.dirty = true;
     }
 
     /**

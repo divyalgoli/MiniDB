@@ -351,14 +351,18 @@ public final class LogManager implements WalLogController, AutoCloseable {
             }
 
             try {
-                writeFully(channel, encoded, cleanTailFilePos);
+                writeOperational(encoded, cleanTailFilePos);
             } catch (IOException writeEx) {
                 try {
                     channel.truncate(cleanTailFilePos);
                     channel.force(true);
                 } catch (IOException | RuntimeException cleanupEx) {
-                    writeEx.addSuppressed(cleanupEx);
                     this.unusable = true;
+                    writeEx.addSuppressed(cleanupEx);
+                } catch (Error cleanupError) {
+                    this.unusable = true;
+                    cleanupError.addSuppressed(writeEx);
+                    throw cleanupError;
                 }
                 throw writeEx;
             }
@@ -388,7 +392,8 @@ public final class LogManager implements WalLogController, AutoCloseable {
                     ? LogSequenceNumber.HEADER_SLOT_0_OFFSET
                     : LogSequenceNumber.HEADER_SLOT_1_OFFSET;
 
-            writeFully(channel, updated.encodeSlotBytes(), targetOffset);
+            byte[] slotBytes = updated.encodeSlotBytes();
+            writeOperational(slotBytes, targetOffset);
             forceOrFailStop();
 
             this.activeSlot = targetSlot;
@@ -581,6 +586,28 @@ public final class LogManager implements WalLogController, AutoCloseable {
             closed = true;
         } finally {
             logLock.unlock();
+        }
+    }
+
+    /**
+     * Writes to the open log. An unchecked failure from the channel leaves the on-disk outcome
+     * unknown, so it makes this instance unusable. An {@code IOException} is left to the caller.
+     */
+    private void writeOperational(byte[] bytes, long offset) throws IOException {
+        ByteBuffer buf = ByteBuffer.wrap(bytes);
+        long pos = offset;
+        while (buf.hasRemaining()) {
+            int written;
+            try {
+                written = channel.write(buf, pos);
+            } catch (RuntimeException | Error ex) {
+                this.unusable = true;
+                throw ex;
+            }
+            if (written <= 0) {
+                throw new IOException("Failed to write WAL bytes at offset " + pos);
+            }
+            pos += written;
         }
     }
 
