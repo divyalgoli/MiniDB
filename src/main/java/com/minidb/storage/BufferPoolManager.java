@@ -16,7 +16,14 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p><strong>Lock ordering:</strong> Always acquire {@code poolLock} before any {@link Page}
  * latch ({@code lockRead}/{@code lockWrite}), and {@link Page} latch before {@link DiskManager}
  * I/O. Callers must never invoke {@link BufferPoolManager} methods while holding a {@link Page}
- * latch.
+ * latch. A WAL-enforced pool additionally takes the log's internal lock last (pool lock, then
+ * page read latch, then WAL), and forces the log while holding the pool lock.
+ *
+ * <p><strong>Modes:</strong> The two-argument constructors create a <em>legacy</em> pool with no
+ * WAL checks. Constructors taking a {@link WalLogController} create a <em>strict</em> pool, which
+ * forces the log through a dirty page's {@code pageLSN} before writing that page and refuses to
+ * write a dirty page that has none. {@link #forBootstrap} creates a WAL-attached pool that may
+ * write unlogged pages of a new database until {@link #completeBootstrap()} makes it strict.
  *
  * <p><strong>Page reference lifecycle:</strong> A {@link Page} returned by {@link #fetchPage(int)}
  * or {@link #newPage()} is valid only until the caller releases its pin via
@@ -44,7 +51,9 @@ public final class BufferPoolManager implements AutoCloseable {
     private final Deque<Integer> freeList;
     private final LruReplacer replacer;
     private final ReentrantLock poolLock = new ReentrantLock();
+    private final WalLogController walController; // null in legacy mode
 
+    private boolean bootstrapping; // guarded by poolLock
     private boolean closed;
 
     /**
@@ -57,7 +66,34 @@ public final class BufferPoolManager implements AutoCloseable {
         this(poolSize, diskManagerStore(Objects.requireNonNull(diskManager, "diskManager must not be null")));
     }
 
+    /**
+     * Creates a strict WAL-enforced buffer pool.
+     *
+     * @param poolSize      number of in-memory frames (must be {@code > 0})
+     * @param diskManager   underlying disk page manager (caller retains close ownership)
+     * @param walController log to force before any dirty page write (caller retains close ownership)
+     */
+    public BufferPoolManager(int poolSize, DiskManager diskManager, WalLogController walController) {
+        this(poolSize,
+                diskManagerStore(Objects.requireNonNull(diskManager, "diskManager must not be null")),
+                walController);
+    }
+
     BufferPoolManager(int poolSize, PageStore pageStore) {
+        this(poolSize, pageStore, null, false);
+    }
+
+    BufferPoolManager(int poolSize, PageStore pageStore, WalLogController walController) {
+        this(poolSize, pageStore,
+                Objects.requireNonNull(walController, "walController must not be null"), false);
+    }
+
+    private BufferPoolManager(
+            int poolSize,
+            PageStore pageStore,
+            WalLogController walController,
+            boolean bootstrapping
+    ) {
         if (poolSize <= 0) {
             throw new IllegalArgumentException("poolSize must be > 0, got " + poolSize);
         }
@@ -70,7 +106,95 @@ public final class BufferPoolManager implements AutoCloseable {
             this.freeList.addLast(i);
         }
         this.replacer = new LruReplacer(poolSize);
+        this.walController = walController;
+        this.bootstrapping = bootstrapping;
         this.closed = false;
+    }
+
+    /**
+     * Creates a WAL-attached pool in bootstrap mode, for initializing an empty database. Until
+     * {@link #completeBootstrap()} succeeds, dirty pages without a {@code pageLSN} may be written.
+     * Pages that do have one still follow WAL-before-data.
+     *
+     * @throws IllegalStateException if the database already has pages
+     */
+    public static BufferPoolManager forBootstrap(
+            int poolSize,
+            DiskManager diskManager,
+            WalLogController walController
+    ) {
+        Objects.requireNonNull(diskManager, "diskManager must not be null");
+        return forBootstrap(poolSize, diskManagerStore(diskManager), walController, diskManager.getPageCount());
+    }
+
+    static BufferPoolManager forBootstrap(
+            int poolSize,
+            PageStore pageStore,
+            WalLogController walController,
+            int existingPageCount
+    ) {
+        Objects.requireNonNull(walController, "walController must not be null");
+        if (existingPageCount != 0) {
+            throw new IllegalStateException(
+                    "Bootstrap requires an empty database, found " + existingPageCount + " pages"
+            );
+        }
+        return new BufferPoolManager(poolSize, pageStore, walController, true);
+    }
+
+    /**
+     * Writes and forces every dirty page, then switches this pool to strict mode permanently.
+     * If writing or forcing fails, the pool stays in bootstrap mode and the call can be retried.
+     *
+     * @throws IllegalStateException if the pool is not in bootstrap mode or any page is pinned
+     * @throws IOException           if the log is unusable or flushing fails
+     */
+    public void completeBootstrap() throws IOException {
+        poolLock.lock();
+        try {
+            ensureOpen();
+            if (!bootstrapping) {
+                throw new IllegalStateException("Buffer pool is not in bootstrap mode");
+            }
+            ensureNoPinnedPages("complete bootstrap of");
+            flushAllPagesInternal();
+            bootstrapping = false;
+        } finally {
+            poolLock.unlock();
+        }
+    }
+
+    /**
+     * Returns {@code true} if every dirty page write requires a forced log: always for a strict
+     * pool, never for a legacy pool, and for a bootstrap pool only after
+     * {@link #completeBootstrap()} succeeds.
+     */
+    public boolean isWalEnforced() {
+        poolLock.lock();
+        try {
+            return walController != null && !bootstrapping;
+        } finally {
+            poolLock.unlock();
+        }
+    }
+
+    /**
+     * Returns the controller supplied at construction, or {@code null} for a legacy pool.
+     */
+    public WalLogController getWalController() {
+        return walController;
+    }
+
+    /**
+     * Returns {@code true} while this pool may still write unlogged dirty pages of a new database.
+     */
+    public boolean isBootstrapping() {
+        poolLock.lock();
+        try {
+            return bootstrapping;
+        } finally {
+            poolLock.unlock();
+        }
     }
 
     private static PageStore diskManagerStore(DiskManager diskManager) {
@@ -149,6 +273,7 @@ public final class BufferPoolManager implements AutoCloseable {
             candidate.setPageId(pageId);
             candidate.setPinCount(1);
             candidate.setDirty(false);
+            candidate.resetPageLSN();
             pageTable.put(pageId, candidateFrameId);
             return candidate;
         } finally {
@@ -357,18 +482,22 @@ public final class BufferPoolManager implements AutoCloseable {
             if (closed) {
                 return;
             }
-            for (Page frame : frames) {
-                if (frame.getPinCount() > 0) {
-                    throw new IllegalStateException(
-                            "Cannot close BufferPoolManager while page " + frame.getPageId()
-                                    + " is still pinned (pinCount=" + frame.getPinCount() + ")"
-                    );
-                }
-            }
+            ensureNoPinnedPages("close");
             flushAllPagesInternal();
             closed = true;
         } finally {
             poolLock.unlock();
+        }
+    }
+
+    private void ensureNoPinnedPages(String action) {
+        for (Page frame : frames) {
+            if (frame.getPinCount() > 0) {
+                throw new IllegalStateException(
+                        "Cannot " + action + " BufferPoolManager while page " + frame.getPageId()
+                                + " is still pinned (pinCount=" + frame.getPinCount() + ")"
+                );
+            }
         }
     }
 
@@ -392,17 +521,36 @@ public final class BufferPoolManager implements AutoCloseable {
     /**
      * Acquires the page read latch before inspecting {@code dirty} so concurrent writers holding
      * {@link Page#lockWrite()} must finish modifying and calling {@link Page#markDirty()} before
-     * the page can be flushed. Clears {@code dirty} only after {@code writePage} succeeds.
+     * the page can be flushed. In a WAL-attached pool the log is forced first. Clears
+     * {@code dirty} only after {@code writePage} succeeds. All dirty-page writes go through here.
      */
     private void flushFrameToDisk(Page frame) throws IOException {
         frame.lockRead();
         try {
             if (frame.isDirty()) {
+                enforceWalBeforeData(frame);
                 pageStore.writePage(frame.getPageId(), frame.getData());
                 frame.clearDirty();
             }
         } finally {
             frame.unlockRead();
+        }
+    }
+
+    private void enforceWalBeforeData(Page frame) throws IOException {
+        if (walController == null) {
+            return;
+        }
+        if (walController.isUnusable()) {
+            throw new IOException("Refusing to write page " + frame.getPageId() + ": WAL is unusable");
+        }
+        long pageLSN = frame.getPageLSN();
+        if (pageLSN != Constants.INVALID_LSN) {
+            walController.flushTo(pageLSN);
+        } else if (!bootstrapping) {
+            throw new IllegalStateException(
+                    "Refusing to write dirty page " + frame.getPageId() + " that has no pageLSN"
+            );
         }
     }
 

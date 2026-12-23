@@ -30,6 +30,7 @@ public final class Page {
     private int pageId = Constants.INVALID_PAGE_ID;
     private int pinCount = 0;
     private volatile boolean dirty = false;
+    private volatile long pageLSN = Constants.INVALID_LSN;
 
     /**
      * Creates an empty, unpinned buffer frame.
@@ -57,6 +58,33 @@ public final class Page {
      */
     public boolean isDirty() {
         return dirty;
+    }
+
+    /**
+     * Returns the LSN of the newest log record applied to this frame since its page was loaded,
+     * or {@link Constants#INVALID_LSN}. Held in memory only; it is not part of the page format.
+     */
+    public long getPageLSN() {
+        return pageLSN;
+    }
+
+    /**
+     * Advances {@code pageLSN} to {@code lsn}. A value lower than the current one is ignored,
+     * so {@code pageLSN} never moves backward while the frame holds the same page.
+     *
+     * @throws IllegalStateException    if the current thread does not hold {@link #lockWrite()}
+     * @throws IllegalArgumentException if {@code lsn} is not positive
+     */
+    public void setPageLSN(long lsn) {
+        if (!latch.isWriteLockedByCurrentThread()) {
+            throw new IllegalStateException("Caller must hold the page write lock before calling setPageLSN()");
+        }
+        if (lsn <= Constants.INVALID_LSN) {
+            throw new IllegalArgumentException("lsn must be positive, got " + lsn);
+        }
+        if (lsn > this.pageLSN) {
+            this.pageLSN = lsn;
+        }
     }
 
     /**
@@ -119,7 +147,12 @@ public final class Page {
         this.pageId = Constants.INVALID_PAGE_ID;
         this.pinCount = 0;
         this.dirty = false;
+        resetPageLSN();
         Arrays.fill(this.data, (byte) 0);
+    }
+
+    void resetPageLSN() {
+        this.pageLSN = Constants.INVALID_LSN;
     }
 
     void setPageId(int pageId) {

@@ -15,6 +15,11 @@ public final class Constants {
      */
     public static final int INVALID_PAGE_ID = -1;
 
+    /**
+     * Sentinel value representing "no log sequence number".
+     */
+    public static final long INVALID_LSN = 0L;
+
     private Constants() {
     }
 }

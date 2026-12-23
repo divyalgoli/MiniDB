@@ -1,5 +1,7 @@
 package com.minidb.tx;
 
+import com.minidb.storage.WalLogController;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -16,8 +18,11 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * Manages durable Write-Ahead Log creation, dual-header maintenance, sequential startup scanning
  * and torn-tail repair, serialized record appends, random-access reads, and {@code force(true)}.
+ *
+ * <p>A failed {@code force} leaves durability unknown, and a later successful one would not prove
+ * that the earlier bytes reached disk. Any such failure therefore makes this instance unusable.
  */
-public final class LogManager implements AutoCloseable {
+public final class LogManager implements WalLogController, AutoCloseable {
 
     interface WalChannel extends AutoCloseable {
         long size() throws IOException;
@@ -206,8 +211,10 @@ public final class LogManager implements AutoCloseable {
 
             if (pendingTruncatePos >= 0L) {
                 channel.truncate(pendingTruncatePos);
-                channel.force(true);
             }
+            // Records read back from the file may only be in the OS cache: force them (and any
+            // tail repair) before the constructor reports them as flushed.
+            channel.force(true);
 
             return new LogManager(walPath, channel, header, selection.activeSlot(), filePos, expectedLSN);
         } catch (IOException | RuntimeException | Error ex) {
@@ -382,7 +389,7 @@ public final class LogManager implements AutoCloseable {
                     : LogSequenceNumber.HEADER_SLOT_1_OFFSET;
 
             writeFully(channel, updated.encodeSlotBytes(), targetOffset);
-            channel.force(true);
+            forceOrFailStop();
 
             this.activeSlot = targetSlot;
             this.activeHeader = updated;
@@ -449,6 +456,7 @@ public final class LogManager implements AutoCloseable {
      * Forces the WAL stream so that {@code targetLSN} (whether a record's start LSN or {@code nextLSN})
      * is durably on disk.
      */
+    @Override
     public void flushTo(long targetLSN) throws IOException {
         if (targetLSN == LogSequenceNumber.INVALID_LSN) {
             ensureOperational();
@@ -468,7 +476,7 @@ public final class LogManager implements AutoCloseable {
                     ? flushedLSN >= nextLSN
                     : flushedLSN > targetLSN;
             if (!alreadyDurable) {
-                channel.force(true);
+                forceOrFailStop();
                 flushedLSN = nextLSN;
             }
         } finally {
@@ -538,6 +546,7 @@ public final class LogManager implements AutoCloseable {
         }
     }
 
+    @Override
     public boolean isUnusable() {
         return unusable;
     }
@@ -554,13 +563,33 @@ public final class LogManager implements AutoCloseable {
                 return;
             }
             if (!unusable && flushedLSN < nextLSN) {
-                channel.force(true);
+                try {
+                    forceOrFailStop();
+                } catch (IOException | RuntimeException | Error forceEx) {
+                    // Release the channel, then report the force failure.
+                    closed = true;
+                    try {
+                        channel.close();
+                    } catch (IOException | RuntimeException closeEx) {
+                        forceEx.addSuppressed(closeEx);
+                    }
+                    throw forceEx;
+                }
                 flushedLSN = nextLSN;
             }
             channel.close();
             closed = true;
         } finally {
             logLock.unlock();
+        }
+    }
+
+    private void forceOrFailStop() throws IOException {
+        try {
+            channel.force(true);
+        } catch (IOException | RuntimeException | Error ex) {
+            this.unusable = true;
+            throw ex;
         }
     }
 
