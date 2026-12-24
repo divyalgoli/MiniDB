@@ -173,7 +173,9 @@ class DiskManagerTest {
     @Test
     void rejectsUnalignedCorruptedDatabaseFile() throws IOException {
         Path dbFile = tempDir.resolve("corrupt.db");
-        Files.write(dbFile, new byte[Constants.PAGE_SIZE + 123]);
+        byte[] corrupt = new byte[Constants.PAGE_SIZE + 123];
+        corrupt[corrupt.length - 1] = 1; // an all-zero incomplete page would be repaired instead
+        Files.write(dbFile, corrupt);
 
         assertThrows(IOException.class, () -> new DiskManager(dbFile));
     }

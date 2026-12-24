@@ -144,12 +144,12 @@ class CatalogPersistenceTest {
             assertThrows(IllegalStateException.class, () -> catalog.hasTable(""));
             assertThrows(IllegalStateException.class, catalog::listTables);
             assertThrows(IllegalStateException.class, catalog::getTableCount);
+        }
 
-            // Simulate process restart from the persisted .db state (Page 0 write did not reach disk).
-            try (DiskManager reopenDm = new DiskManager(dbFile);
-                 BufferPoolManager reopenBpm = new BufferPoolManager(2, reopenDm)) {
-                assertThrows(IllegalStateException.class, () -> Catalog.open(reopenBpm, reopenDm));
-            }
+        // Simulate process restart from the persisted .db state (Page 0 write did not reach disk).
+        try (DiskManager reopenDm = new DiskManager(dbFile);
+             BufferPoolManager reopenBpm = new BufferPoolManager(2, reopenDm)) {
+            assertThrows(IllegalStateException.class, () -> Catalog.open(reopenBpm, reopenDm));
         }
     }
 

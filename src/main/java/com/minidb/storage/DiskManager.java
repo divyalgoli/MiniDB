@@ -4,7 +4,9 @@ import com.minidb.common.Constants;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -13,57 +15,133 @@ import java.util.Objects;
 /**
  * Manages raw fixed-size (4096-byte) page allocation and positional I/O
  * against a single binary database file using {@link FileChannel} and {@link ByteBuffer}.
+ *
+ * <p><strong>Exclusive access:</strong> an instance holds a lock on {@code <database>.lock} from
+ * before the database is inspected until {@link #close()}. A second open of the same database, in
+ * this or another process, fails. The lock only restrains cooperating openers, and hard-linked
+ * database paths are not supported.
+ *
+ * <p><strong>Lost channel:</strong> if the file channel is closed underneath this instance (for
+ * example by a thread interrupt during I/O), it is permanently unavailable and {@link #isClosed()}
+ * returns {@code true}; {@link #close()} must still be called to release the lock. This stops disk
+ * I/O only: a {@link BufferPoolManager} can still serve and modify pages it has cached.
  */
 public final class DiskManager implements AutoCloseable {
 
+    /** The database file operations in use, so that tests can inject failures. */
+    interface PageChannel {
+        long size() throws IOException;
+
+        int read(ByteBuffer dst, long position) throws IOException;
+
+        int write(ByteBuffer src, long position) throws IOException;
+
+        void truncate(long size) throws IOException;
+
+        void force(boolean metaData) throws IOException;
+
+        void close() throws IOException;
+    }
+
+    @FunctionalInterface
+    interface ChannelOpener {
+        PageChannel open(Path path) throws IOException;
+    }
+
     private final Path dbPath;
-    private final FileChannel channel;
+    private final PageChannel channel;
+    private final DatabaseFileLock fileLock;
     private int pageCount;
-    private boolean closed;
+    private volatile boolean closed;
+    private volatile boolean channelLost;
 
     /**
      * Opens an existing database file or creates a new one at {@code dbPath}.
      *
+     * <p>A file ending in an incomplete page whose bytes are all zero, as an interrupted
+     * allocation leaves it, is truncated to the previous page boundary and forced. This is a
+     * conservative heuristic; it cannot prove where the bytes came from. An incomplete page with
+     * any other content is rejected and the file is not modified. Complete pages are never
+     * removed or rewritten.
+     *
      * @param dbPath path to the binary {@code .db} file
-     * @throws IOException if the file cannot be opened or its size is not page-aligned
+     * @throws IOException if the database is already open, cannot be opened, has a non-zero
+     *                     incomplete page, or its repair fails
      */
     public DiskManager(Path dbPath) throws IOException {
+        this(dbPath, DiskManager::openFile, DatabaseFileLock::openSidecar);
+    }
+
+    DiskManager(Path dbPath, ChannelOpener channelOpener, DatabaseFileLock.Opener lockOpener)
+            throws IOException {
         this.dbPath = Objects.requireNonNull(dbPath, "dbPath must not be null");
         Path parent = dbPath.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
         }
-
-        FileChannel opened = FileChannel.open(
-                dbPath,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.READ,
-                StandardOpenOption.WRITE
-        );
-
         try {
-            long fileSize = opened.size();
-            if (fileSize % Constants.PAGE_SIZE != 0) {
-                throw new IOException(
-                        "Corrupted database file: size " + fileSize
-                                + " is not a multiple of PAGE_SIZE (" + Constants.PAGE_SIZE + ")"
-                );
-            }
-            long totalPages = fileSize / Constants.PAGE_SIZE;
-            if (totalPages > Integer.MAX_VALUE) {
-                throw new IOException("Database file exceeds maximum addressable page count: " + totalPages);
-            }
-            this.channel = opened;
-            this.pageCount = (int) totalPages;
-            this.closed = false;
-        } catch (IOException | RuntimeException ex) {
-            opened.close();
-            throw ex;
+            Files.createFile(dbPath);
+        } catch (FileAlreadyExistsException existing) {
+            // Opening an existing database.
         }
+        // The real path, so that relative spellings and symlinks share one lock.
+        Path realPath = dbPath.toRealPath();
+
+        DatabaseFileLock acquired = DatabaseFileLock.acquire(realPath, lockOpener);
+        PageChannel opened = null;
+        try {
+            opened = channelOpener.open(realPath);
+            this.pageCount = repairAndCountPages(opened);
+        } catch (Throwable failure) {
+            if (opened != null) {
+                try {
+                    opened.close();
+                } catch (Throwable closeFailure) {
+                    DatabaseFileLock.combine(failure, closeFailure);
+                }
+            }
+            acquired.release(failure);
+            throw failure;
+        }
+        this.channel = opened;
+        this.fileLock = acquired;
+    }
+
+    private static int repairAndCountPages(PageChannel channel) throws IOException {
+        long fileSize = channel.size();
+        long tail = fileSize % Constants.PAGE_SIZE;
+        long boundary = fileSize - tail;
+        long totalPages = boundary / Constants.PAGE_SIZE;
+        if (totalPages > Integer.MAX_VALUE) {
+            throw new IOException("Database file exceeds maximum addressable page count: " + totalPages);
+        }
+        if (tail != 0) {
+            ByteBuffer incomplete = ByteBuffer.allocate((int) tail);
+            readFully(channel, incomplete, boundary);
+            for (byte b : incomplete.array()) {
+                if (b != 0) {
+                    throw new IOException(
+                            "Corrupted database file: size " + fileSize + " is not a multiple of PAGE_SIZE ("
+                                    + Constants.PAGE_SIZE + ") and the incomplete page is not all zeros"
+                    );
+                }
+            }
+            channel.truncate(boundary);
+            channel.force(true);
+            long repaired = channel.size();
+            if (repaired != boundary) {
+                throw new IOException("Database file repair failed: size is " + repaired + ", not " + boundary);
+            }
+        }
+        return (int) totalPages;
     }
 
     /**
      * Allocates the next sequential page and zero-initializes it on disk.
+     *
+     * <p>The page ID is returned, and the page count advanced, only after the whole zero page has
+     * been written. After a failed write no ID is published; a later call, or a reopen, retries
+     * the same candidate. Allocation does not force the file.
      *
      * @return the zero-based identifier of the newly allocated page
      * @throws IOException if extending the file fails
@@ -78,7 +156,12 @@ public final class DiskManager implements AutoCloseable {
         long offset = pageOffset(newPageId);
         // Zero-fill immediately so file size and pageCount stay consistent across reopens.
         ByteBuffer zeroPage = ByteBuffer.allocate(Constants.PAGE_SIZE);
-        writeFully(zeroPage, offset);
+        try {
+            writeFully(zeroPage, offset);
+        } catch (ClosedChannelException ex) {
+            channelLost = true;
+            throw ex;
+        }
         pageCount++;
         return newPageId;
     }
@@ -96,7 +179,12 @@ public final class DiskManager implements AutoCloseable {
         validatePageBuffer(pageData);
 
         ByteBuffer buffer = ByteBuffer.wrap(pageData);
-        readFully(buffer, pageOffset(pageId));
+        try {
+            readFully(channel, buffer, pageOffset(pageId));
+        } catch (ClosedChannelException ex) {
+            channelLost = true;
+            throw ex;
+        }
     }
 
     /**
@@ -112,7 +200,12 @@ public final class DiskManager implements AutoCloseable {
         validatePageBuffer(pageData);
 
         ByteBuffer buffer = ByteBuffer.wrap(pageData);
-        writeFully(buffer, pageOffset(pageId));
+        try {
+            writeFully(buffer, pageOffset(pageId));
+        } catch (ClosedChannelException ex) {
+            channelLost = true;
+            throw ex;
+        }
     }
 
     /**
@@ -122,7 +215,12 @@ public final class DiskManager implements AutoCloseable {
      */
     public synchronized void flush() throws IOException {
         ensureOpen();
-        channel.force(true);
+        try {
+            channel.force(true);
+        } catch (ClosedChannelException ex) {
+            channelLost = true;
+            throw ex;
+        }
     }
 
     /**
@@ -140,17 +238,35 @@ public final class DiskManager implements AutoCloseable {
     }
 
     /**
-     * Returns {@code true} if this {@code DiskManager} has been closed.
+     * Returns {@code true} if this {@code DiskManager} has been closed or has lost its file
+     * channel. Safe to call from any thread without waiting for I/O in progress.
      */
-    public synchronized boolean isClosed() {
-        return closed;
+    public boolean isClosed() {
+        return closed || channelLost;
     }
 
+    /** Closes the database file, then releases the database lock. Both are always attempted. */
     @Override
     public synchronized void close() throws IOException {
-        if (!closed) {
-            closed = true;
+        if (closed) {
+            return;
+        }
+        closed = true;
+        Throwable failure = null;
+        try {
             channel.close();
+        } catch (Throwable t) {
+            failure = t;
+        }
+        failure = fileLock.release(failure);
+        if (failure instanceof IOException io) {
+            throw io;
+        }
+        if (failure instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        if (failure instanceof Error error) {
+            throw error;
         }
     }
 
@@ -165,7 +281,7 @@ public final class DiskManager implements AutoCloseable {
         }
     }
 
-    private void readFully(ByteBuffer buffer, long offset) throws IOException {
+    private static void readFully(PageChannel channel, ByteBuffer buffer, long offset) throws IOException {
         long position = offset;
         while (buffer.hasRemaining()) {
             int read = channel.read(buffer, position);
@@ -184,6 +300,9 @@ public final class DiskManager implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("DiskManager is closed");
         }
+        if (channelLost) {
+            throw new IllegalStateException("DiskManager is unavailable: its file channel was closed");
+        }
     }
 
     private void validatePageId(int pageId) {
@@ -201,5 +320,40 @@ public final class DiskManager implements AutoCloseable {
                     "pageData must be non-null with length " + Constants.PAGE_SIZE + ", got " + actual
             );
         }
+    }
+
+    private static PageChannel openFile(Path path) throws IOException {
+        FileChannel file = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        return new PageChannel() {
+            @Override
+            public long size() throws IOException {
+                return file.size();
+            }
+
+            @Override
+            public int read(ByteBuffer dst, long position) throws IOException {
+                return file.read(dst, position);
+            }
+
+            @Override
+            public int write(ByteBuffer src, long position) throws IOException {
+                return file.write(src, position);
+            }
+
+            @Override
+            public void truncate(long size) throws IOException {
+                file.truncate(size);
+            }
+
+            @Override
+            public void force(boolean metaData) throws IOException {
+                file.force(metaData);
+            }
+
+            @Override
+            public void close() throws IOException {
+                file.close();
+            }
+        };
     }
 }

@@ -4,6 +4,7 @@ target/
 # Database runtime artifacts
 *.db
 *.wal
+*.db.lock
 
 # IDE files
 .idea/

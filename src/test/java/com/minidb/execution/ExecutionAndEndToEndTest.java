@@ -246,7 +246,9 @@ class ExecutionAndEndToEndTest {
     void databaseOpenCleanupAndCloseRetryPreserveDiskManager() throws IOException {
         // Failed open() on corrupted file cleans up DiskManager handle cleanly.
         Path corruptDb = tempDir.resolve("corrupt.db");
-        Files.write(corruptDb, new byte[123]);
+        byte[] corrupt = new byte[123];
+        corrupt[0] = 1; // an all-zero incomplete page would be repaired instead
+        Files.write(corruptDb, corrupt);
         assertThrows(IOException.class, () -> Database.open(corruptDb));
         assertTrue(Files.deleteIfExists(corruptDb));
 

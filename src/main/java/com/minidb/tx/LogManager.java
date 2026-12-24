@@ -4,6 +4,7 @@ import com.minidb.storage.WalLogController;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
@@ -427,6 +428,9 @@ public final class LogManager implements WalLogController, AutoCloseable {
             }
             byte[] recordBytes = readExact(channel, filePos, totalLen);
             return LogRecord.decode(recordBytes, lsn, activeHeader.firstLSN());
+        } catch (ClosedChannelException ex) {
+            this.unusable = true;
+            throw ex;
         } finally {
             logLock.unlock();
         }
@@ -600,6 +604,9 @@ public final class LogManager implements WalLogController, AutoCloseable {
             int written;
             try {
                 written = channel.write(buf, pos);
+            } catch (ClosedChannelException ex) {
+                this.unusable = true;
+                throw ex;
             } catch (RuntimeException | Error ex) {
                 this.unusable = true;
                 throw ex;
