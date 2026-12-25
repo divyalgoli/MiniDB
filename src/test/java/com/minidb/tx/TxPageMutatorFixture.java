@@ -105,8 +105,9 @@ abstract class TxPageMutatorFixture {
 
     static final class Ops implements LogManager.WalFileOps {
 
-        /** Thrown by the next write, once. */
+        /** Thrown by the next write, once, after {@link #writesBeforeFailure} successful ones. */
         Throwable nextWriteFailure;
+        int writesBeforeFailure;
         boolean failTruncate;
 
         @Override
@@ -128,6 +129,10 @@ abstract class TxPageMutatorFixture {
 
                 @Override
                 public int write(ByteBuffer src, long position) throws IOException {
+                    if (nextWriteFailure != null && writesBeforeFailure > 0) {
+                        writesBeforeFailure--;
+                        return fc.write(src, position);
+                    }
                     Throwable failure = nextWriteFailure;
                     nextWriteFailure = null;
                     if (failure instanceof IOException io) {

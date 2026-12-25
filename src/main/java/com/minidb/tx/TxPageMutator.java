@@ -211,7 +211,7 @@ public final class TxPageMutator {
     }
 
     /** Keeps the original failure primary; with none, the cleanup failure is thrown. */
-    private static void rethrowUnlessSuppressed(Throwable original, Throwable cleanup) {
+    static void rethrowUnlessSuppressed(Throwable original, Throwable cleanup) {
         if (original != null) {
             original.addSuppressed(cleanup);
         } else if (cleanup instanceof Error error) {
