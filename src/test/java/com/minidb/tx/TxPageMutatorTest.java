@@ -99,15 +99,17 @@ class TxPageMutatorTest extends TxPageMutatorFixture {
 
     @Test
     void requiresAWalEnforcedPool() throws IOException {
-        Transaction tx = beginWithLock();
-        assertRejected(IllegalStateException.class,
-                new TxPageMutator(manager, new BufferPoolManager(2, disk)), tx);
+        // A legacy pool has no log at all, so it is rejected at construction.
+        assertThrows(IllegalStateException.class, () -> new TxPageMutator(
+                new TransactionManager(log, locks), new BufferPoolManager(2, disk)));
 
         try (DiskManager empty = new DiskManager(tempDir.resolve("bootstrap.db"))) {
             BufferPoolManager bootstrap = BufferPoolManager.forBootstrap(2, empty, log);
             int id = bootstrap.newPage().getPageId();
             bootstrap.unpinPage(id, false);
+            manager = new TransactionManager(log, locks);
             TxPageMutator target = new TxPageMutator(manager, bootstrap);
+            Transaction tx = beginWithLock();
             assertRejected(IllegalStateException.class, target, tx);
 
             bootstrap.completeBootstrap();
@@ -117,10 +119,11 @@ class TxPageMutatorTest extends TxPageMutatorFixture {
 
     @Test
     void requiresTheSameLogManagerInstance() throws IOException {
-        Transaction tx = beginWithLock();
         try (LogManager otherLog = LogManager.open(tempDir.resolve("other.wal"))) {
-            assertRejected(IllegalStateException.class,
-                    new TxPageMutator(manager, new BufferPoolManager(2, disk, otherLog)), tx);
+            TransactionManager fresh = new TransactionManager(log, locks);
+            assertThrows(IllegalStateException.class,
+                    () -> new TxPageMutator(fresh, new BufferPoolManager(2, disk, otherLog)));
+            new TxPageMutator(fresh, pool); // the rejected pool registered nothing
         }
     }
 
@@ -145,8 +148,8 @@ class TxPageMutatorTest extends TxPageMutatorFixture {
 
     @Test
     void rejectsNestedMutationAcrossMutatorsAndRecovers() throws Exception {
+        TxPageMutator second = new TxPageMutator(new TransactionManager(log, locks), pool);
         Transaction tx = beginWithLock();
-        TxPageMutator second = new TxPageMutator(manager, pool);
         for (TxPageMutator inner : new TxPageMutator[]{mutator, second}) {
             assertThrows(TransactionException.class, () -> mutator.mutate(tx, TABLE, pageId,
                     scratch -> inner.mutate(tx, TABLE, pageId, fill(0, 1, 1))));
@@ -288,10 +291,9 @@ class TxPageMutatorTest extends TxPageMutatorFixture {
 
     @Test
     void aLatchedReaderSeesOnlyTheCompleteInstalledImage() throws Exception {
-        Transaction tx = beginWithLock();
         CountDownLatch readerStarted = new CountDownLatch(1);
         AtomicReference<CompletableFuture<byte[]>> reader = new AtomicReference<>();
-        TxPageMutator observed = new TxPageMutator(manager, pool, (page, image, lsn) -> {
+        TxPageMutator observed = newMutator(pool, (page, image, lsn) -> {
             reader.set(CompletableFuture.supplyAsync(() -> {
                 readerStarted.countDown();
                 page.lockRead();
@@ -305,6 +307,7 @@ class TxPageMutatorTest extends TxPageMutatorFixture {
             assertFalse(reader.get().isDone());
             page.installImage(image, lsn);
         });
+        Transaction tx = beginWithLock();
 
         observed.mutate(tx, TABLE, pageId, fill(0, 4096, 4));
 
@@ -329,7 +332,7 @@ class TxPageMutatorTest extends TxPageMutatorFixture {
     void aCheckpointWriterCannotEnterBetweenLoggingAndInstallation() throws Exception {
         CountDownLatch logged = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        TxPageMutator paused = new TxPageMutator(manager, pool, (page, image, lsn) -> {
+        TxPageMutator paused = newMutator(pool, (page, image, lsn) -> {
             logged.countDown();
             await(release);
             page.installImage(image, lsn);

@@ -71,15 +71,15 @@ class TxPageMutatorFailureTest extends TxPageMutatorFixture {
     @CsvSource({"runtime,false", "error,false", "runtime,true", "error,true"})
     void anInstallFailureAfterLoggingFailStopsWithAWholeImage(String kind, boolean afterInstall)
             throws Exception {
-        Transaction tx = beginWithLock();
-        long begin = tx.getLastLSN();
         Throwable failure = failure(kind);
-        TxPageMutator failing = new TxPageMutator(manager, pool, (page, image, lsn) -> {
+        TxPageMutator failing = newMutator(pool, (page, image, lsn) -> {
             if (afterInstall) {
                 page.installImage(image, lsn);
             }
             sneaky(failure);
         });
+        Transaction tx = beginWithLock();
+        long begin = tx.getLastLSN();
 
         assertSame(failure, assertThrows(Throwable.class,
                 () -> failing.mutate(tx, TABLE, pageId, fill(0, 4096, 2))));
@@ -93,11 +93,11 @@ class TxPageMutatorFailureTest extends TxPageMutatorFixture {
 
     @Test
     void aLatchReleaseFailureAfterLoggingFailStopsAndStillUnpins() throws Exception {
-        Transaction tx = beginWithLock();
-        TxPageMutator breaking = new TxPageMutator(manager, pool, (page, image, lsn) -> {
+        TxPageMutator breaking = newMutator(pool, (page, image, lsn) -> {
             page.installImage(image, lsn);
             page.unlockWrite();
         });
+        Transaction tx = beginWithLock();
 
         assertThrows(IllegalMonitorStateException.class,
                 () -> breaking.mutate(tx, TABLE, pageId, fill(0, 1, 2)));
@@ -108,11 +108,11 @@ class TxPageMutatorFailureTest extends TxPageMutatorFixture {
 
     @Test
     void aLostPinAfterLoggingFailStops() throws Exception {
-        Transaction tx = beginWithLock();
-        TxPageMutator breaking = new TxPageMutator(manager, pool, (page, image, lsn) -> {
+        TxPageMutator breaking = newMutator(pool, (page, image, lsn) -> {
             page.installImage(image, lsn);
             pool.unpinPage(pageId, false);
         });
+        Transaction tx = beginWithLock();
 
         IllegalStateException thrown = assertThrows(IllegalStateException.class,
                 () -> breaking.mutate(tx, TABLE, pageId, fill(0, 1, 2)));
@@ -124,12 +124,12 @@ class TxPageMutatorFailureTest extends TxPageMutatorFixture {
 
     @Test
     void theInstallFailureStaysPrimaryWhenCleanupAlsoFails() throws Exception {
-        Transaction tx = beginWithLock();
         InternalError failure = new InternalError("install");
-        TxPageMutator breaking = new TxPageMutator(manager, pool, (page, image, lsn) -> {
+        TxPageMutator breaking = newMutator(pool, (page, image, lsn) -> {
             page.unlockWrite();
             throw failure;
         });
+        Transaction tx = beginWithLock();
 
         assertSame(failure, assertThrows(InternalError.class,
                 () -> breaking.mutate(tx, TABLE, pageId, fill(0, 1, 2))));
@@ -161,10 +161,10 @@ class TxPageMutatorFailureTest extends TxPageMutatorFixture {
 
     @Test
     void aFullPoolIsReportedWithoutFailStop() throws IOException {
-        Transaction tx = beginWithLock();
         BufferPoolManager small = new BufferPoolManager(1, disk, log);
         small.newPage(); // the only frame stays pinned
-        TxPageMutator target = new TxPageMutator(manager, small);
+        TxPageMutator target = newMutator(small, Page::installImage);
+        Transaction tx = beginWithLock();
 
         assertThrows(BufferPoolFullException.class,
                 () -> target.mutate(tx, TABLE, pageId, fill(0, 1, 1)));

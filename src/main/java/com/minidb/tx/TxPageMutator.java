@@ -18,6 +18,10 @@ import java.util.OptionalLong;
  * pinned until after it is unpinned. The caller must not hold any page latch when calling
  * {@link #mutate}.
  *
+ * <p><strong>Storage health:</strong> construction registers the pool's storage with the manager,
+ * which takes one mutator and only before its first transaction. After the storage becomes
+ * unavailable, mutations are refused and the manager reports no further commit as successful.
+ *
  * <p><strong>Resource mapping:</strong> the mutator checks that the transaction holds the supplied
  * {@link LockResource} exclusively. It cannot tell whether that resource protects the page; choosing
  * the right resource is the caller's responsibility.
@@ -53,6 +57,11 @@ public final class TxPageMutator {
         this.txManager = Objects.requireNonNull(txManager, "txManager must not be null");
         this.pool = Objects.requireNonNull(pool, "pool must not be null");
         this.installer = Objects.requireNonNull(installer, "installer must not be null");
+        if (pool.getWalController() != txManager.getLogManager()) {
+            throw new IllegalStateException("Buffer pool and TransactionManager must share one LogManager");
+        }
+        // Throws if this manager already has storage, so a mutator can never be left ungated.
+        txManager.registerStorageHealth(pool::isStorageAvailable);
     }
 
     /**
@@ -80,6 +89,8 @@ public final class TxPageMutator {
         MUTATING.set(Boolean.TRUE);
         try {
             return txManager.withCheckpointReadLock(() -> {
+                // Again: storage may have been lost while waiting for the barrier.
+                requireStorage();
                 // lastLSN just before the append; allocated up front for the failure path.
                 long[] appendBase = {NOT_APPENDING};
                 try {
@@ -113,8 +124,12 @@ public final class TxPageMutator {
         if (!pool.isWalEnforced()) {
             throw new IllegalStateException("Page mutation requires a WAL-enforced buffer pool");
         }
-        if (pool.getWalController() != txManager.getLogManager()) {
-            throw new IllegalStateException("Buffer pool and TransactionManager must share one LogManager");
+        requireStorage();
+    }
+
+    private void requireStorage() {
+        if (!pool.isStorageAvailable()) {
+            throw new IllegalStateException("Page storage is unavailable");
         }
     }
 

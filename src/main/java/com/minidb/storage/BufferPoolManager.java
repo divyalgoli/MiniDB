@@ -43,6 +43,11 @@ public final class BufferPoolManager implements AutoCloseable {
         void writePage(int pageId, byte[] pageData) throws IOException;
 
         void flush() throws IOException;
+
+        /** Returns {@code false} once this store can no longer do I/O. */
+        default boolean isAvailable() {
+            return true;
+        }
     }
 
     private final PageStore pageStore;
@@ -165,6 +170,15 @@ public final class BufferPoolManager implements AutoCloseable {
     }
 
     /**
+     * Returns {@code false} once the underlying store can no longer do I/O, for example because
+     * its {@code DiskManager} was closed or lost its channel. Cached pages may still be served.
+     * Takes no lock.
+     */
+    public boolean isStorageAvailable() {
+        return pageStore.isAvailable();
+    }
+
+    /**
      * Returns {@code true} if every dirty page write requires a forced log: always for a strict
      * pool, never for a legacy pool, and for a bootstrap pool only after
      * {@link #completeBootstrap()} succeeds.
@@ -199,6 +213,11 @@ public final class BufferPoolManager implements AutoCloseable {
 
     private static PageStore diskManagerStore(DiskManager diskManager) {
         return new PageStore() {
+            @Override
+            public boolean isAvailable() {
+                return !diskManager.isClosed();
+            }
+
             @Override
             public int allocatePage() throws IOException {
                 return diskManager.allocatePage();

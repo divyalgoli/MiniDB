@@ -55,6 +55,15 @@ abstract class TxPageMutatorFixture {
         log.close();
     }
 
+    /**
+     * A manager takes one mutator, so another one replaces the manager. Call before beginning.
+     */
+    TxPageMutator newMutator(BufferPoolManager target, TxPageMutator.ImageInstaller installer) {
+        manager = new TransactionManager(log, locks);
+        mutator = new TxPageMutator(manager, target, installer);
+        return mutator;
+    }
+
     Transaction beginWithLock() throws IOException {
         Transaction tx = manager.begin(true);
         manager.acquireExclusiveLock(tx, TABLE);
@@ -110,6 +119,34 @@ abstract class TxPageMutatorFixture {
         int writesBeforeFailure;
         boolean failTruncate;
 
+        /** Run once around a channel call, after skipping the given number of calls. */
+        private Runnable readHook;
+        private int readsBeforeHook;
+        private boolean readHookAfter;
+        private Runnable writeHook;
+        private int writesBeforeHook;
+        private Runnable forceHook;
+
+        void beforeRead(int skipped, Runnable hook) {
+            readHook = hook;
+            readsBeforeHook = skipped;
+            readHookAfter = false;
+        }
+
+        void afterRead(int skipped, Runnable hook) {
+            beforeRead(skipped, hook);
+            readHookAfter = true;
+        }
+
+        void beforeWrite(int skipped, Runnable hook) {
+            writeHook = hook;
+            writesBeforeHook = skipped;
+        }
+
+        void afterNextForce(Runnable hook) {
+            forceHook = hook;
+        }
+
         @Override
         public LogManager.WalChannel openChannel(Path path, boolean createNew) throws IOException {
             FileChannel fc = createNew
@@ -124,11 +161,28 @@ abstract class TxPageMutatorFixture {
 
                 @Override
                 public int read(ByteBuffer dst, long position) throws IOException {
-                    return fc.read(dst, position);
+                    Runnable due = null;
+                    if (readHook != null && readsBeforeHook-- == 0) {
+                        due = readHook;
+                        readHook = null;
+                    }
+                    if (due != null && !readHookAfter) {
+                        due.run();
+                    }
+                    int read = fc.read(dst, position);
+                    if (due != null && readHookAfter) {
+                        due.run();
+                    }
+                    return read;
                 }
 
                 @Override
                 public int write(ByteBuffer src, long position) throws IOException {
+                    if (writeHook != null && writesBeforeHook-- == 0) {
+                        Runnable due = writeHook;
+                        writeHook = null;
+                        due.run();
+                    }
                     if (nextWriteFailure != null && writesBeforeFailure > 0) {
                         writesBeforeFailure--;
                         return fc.write(src, position);
@@ -158,6 +212,11 @@ abstract class TxPageMutatorFixture {
                 @Override
                 public void force(boolean metaData) throws IOException {
                     fc.force(metaData);
+                    if (forceHook != null) {
+                        Runnable due = forceHook;
+                        forceHook = null;
+                        due.run();
+                    }
                 }
 
                 @Override

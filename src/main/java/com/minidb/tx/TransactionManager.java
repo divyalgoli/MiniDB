@@ -9,6 +9,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * Coordinates WAL-backed transaction lifecycles, Strict 2PL lock acquisition with deterministic
@@ -34,7 +35,11 @@ public final class TransactionManager {
         }
     }
 
-    private record PreflightSummary(boolean containsPhysicalMutation) {
+    private record PreflightSummary(boolean containsPhysicalMutation, boolean containsCompensation) {
+        /** Whether pages were changed, including changes since compensated in the cache. */
+        boolean changedPages() {
+            return containsPhysicalMutation || containsCompensation;
+        }
     }
 
     private final LogManager logManager;
@@ -46,6 +51,10 @@ public final class TransactionManager {
     private final ReentrantReadWriteLock checkpointBarrier = new ReentrantReadWriteLock(true);
 
     private volatile boolean failStop = false;
+
+    private final Object healthRegistration = new Object();
+    private boolean transactionsStarted; // guarded by healthRegistration
+    private volatile BooleanSupplier storageHealth; // null if no page storage is registered
 
     public TransactionManager(LogManager logManager, LockManager lockManager) {
         this(logManager, lockManager, 1L, null);
@@ -66,10 +75,45 @@ public final class TransactionManager {
         this.undoHandler = undoHandler;
     }
 
+    /**
+     * Registers the health of the page storage this manager's transactions change. Once it reports
+     * unavailable, no commit succeeds and no rollback that needs page undo reports success.
+     * Permitted once, and only before the first {@link #begin}.
+     *
+     * @throws IllegalStateException if health is already registered or a transaction has begun
+     */
+    void registerStorageHealth(BooleanSupplier available) {
+        Objects.requireNonNull(available, "available must not be null");
+        synchronized (healthRegistration) {
+            if (storageHealth != null) {
+                throw new IllegalStateException(
+                        "Storage health is already registered; a TransactionManager takes one TxPageMutator");
+            }
+            if (transactionsStarted) {
+                throw new IllegalStateException("Storage health must be registered before the first transaction");
+            }
+            storageHealth = available;
+        }
+    }
+
+    private boolean isStorageAvailable() {
+        BooleanSupplier health = storageHealth;
+        return health == null || health.getAsBoolean();
+    }
+
+    private void requireStorage(String action, Transaction tx) {
+        if (!isStorageAvailable()) {
+            throw new TransactionException("Cannot " + action + " " + tx.getId() + ": page storage is unavailable");
+        }
+    }
+
     public Transaction begin(boolean explicit) throws IOException {
         ensureOperational();
         if (currentSessionTx.get() != null) {
             throw new TransactionException("Nested transactions are not supported on the same thread");
+        }
+        synchronized (healthRegistration) {
+            transactionsStarted = true;
         }
 
         checkpointBarrier.readLock().lock();
@@ -140,6 +184,8 @@ public final class TransactionManager {
 
     public void commit(Transaction tx) throws IOException {
         requireOwnedActiveTransaction(tx);
+        // Refused before any COMMIT record: the transaction stays ACTIVE with its locks.
+        requireStorage("commit", tx);
 
         boolean releaseLocks = false;
         boolean runCaseARollback = false;
@@ -147,6 +193,9 @@ public final class TransactionManager {
 
         checkpointBarrier.readLock().lock();
         try {
+            // Again: storage may have been lost while waiting for the barrier.
+            requireStorage("commit", tx);
+
             long commitLsn;
             try {
                 commitLsn = logManager.appendCommit(tx.getId().value(), tx.getLastLSN());
@@ -172,6 +221,13 @@ public final class TransactionManager {
                     // Case B: COMMIT record published, durability uncertain.
                     markInDoubtAndFailStop(tx);
                     throw flushEx;
+                }
+
+                // Lost while committing: COMMIT may be durable, but pages cannot be written.
+                if (!isStorageAvailable()) {
+                    markInDoubtAndFailStop(tx);
+                    throw new TransactionException("Outcome of " + tx.getId()
+                            + " is unknown: page storage became unavailable during commit");
                 }
 
                 // COMMIT is durable: mark COMMITTED and detach from activeTransactions under barrier.
@@ -218,6 +274,18 @@ public final class TransactionManager {
     }
 
     public void rollback(Transaction tx) throws IOException {
+        // A pending interrupt would close the file channels on the first I/O.
+        boolean interrupted = Thread.interrupted();
+        try {
+            rollbackUninterrupted(tx);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void rollbackUninterrupted(Transaction tx) throws IOException {
         requireOwnedActiveTransaction(tx);
 
         boolean releaseLocks = false;
@@ -236,7 +304,13 @@ public final class TransactionManager {
             long abortLsn = logManager.appendAbort(tx.getId().value(), tx.getLastLSN());
             tx.setLastLSN(abortLsn);
 
+            if (preflight.changedPages()) {
+                requireStorage("roll back", tx); // ABORT is logged; no undo is attempted
+            }
             executeUndoLoop(tx, abortLsn, true, LogSequenceNumber.INVALID_LSN);
+            if (preflight.changedPages()) {
+                requireStorage("roll back", tx);
+            }
 
             logManager.appendTxEnd(tx.getId().value(), tx.getLastLSN());
             tx.setState(TransactionState.ABORTED);
@@ -255,6 +329,18 @@ public final class TransactionManager {
     }
 
     public void rollbackTo(Transaction tx, long savepointLSN) throws IOException {
+        // A pending interrupt would close the file channels on the first I/O.
+        boolean interrupted = Thread.interrupted();
+        try {
+            rollbackToUninterrupted(tx, savepointLSN);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void rollbackToUninterrupted(Transaction tx, long savepointLSN) throws IOException {
         requireOwnedActiveTransaction(tx);
         if (!LogSequenceNumber.isValid(savepointLSN)
                 || savepointLSN < tx.getBeginLSN()
@@ -276,7 +362,13 @@ public final class TransactionManager {
                 );
             }
 
+            if (preflight.changedPages()) {
+                requireStorage("roll back to a savepoint in", tx);
+            }
             executeUndoLoop(tx, tx.getLastLSN(), false, savepointLSN);
+            if (preflight.changedPages()) {
+                requireStorage("roll back to a savepoint in", tx);
+            }
         } catch (InvalidSavepointException ex) {
             // Caller supplied a non-ancestor savepoint: leave transaction ACTIVE, locks held, WAL untouched.
             throw new TransactionException(ex.getMessage(), ex);
@@ -433,13 +525,15 @@ public final class TransactionManager {
 
     private PreflightSummary preflightFullRollback(Transaction tx) throws IOException {
         boolean hasPhysical = false;
+        boolean hasCompensation = false;
         long cursor = tx.getLastLSN();
         while (true) {
             LogRecord rec = readOwnedRecord(tx, cursor);
             validateUndoChainRecord(tx, rec);
             if (rec.type() == LogRecordType.BEGIN) {
-                return new PreflightSummary(hasPhysical);
+                return new PreflightSummary(hasPhysical, hasCompensation);
             }
+            hasCompensation |= rec.type() == LogRecordType.CLR;
             if (rec.type() == LogRecordType.PAGE_WRITE || rec.type() == LogRecordType.PAGE_ALLOCATE) {
                 hasPhysical = true;
             }
@@ -455,11 +549,12 @@ public final class TransactionManager {
 
     private PreflightSummary preflightSavepointRollback(Transaction tx, long savepointLSN) throws IOException {
         boolean hasPhysical = false;
+        boolean hasCompensation = false;
         long cursor = tx.getLastLSN();
         LogRecord head = readOwnedRecord(tx, cursor);
         validateUndoChainRecord(tx, head);
         if (savepointLSN == cursor) {
-            return new PreflightSummary(false);
+            return new PreflightSummary(false, false);
         }
 
         while (true) {
@@ -468,6 +563,7 @@ public final class TransactionManager {
                         "Savepoint LSN " + savepointLSN + " is not an ancestor in undo chain of " + tx.getId()
                 );
             }
+            hasCompensation |= head.type() == LogRecordType.CLR;
             if (head.type() == LogRecordType.PAGE_WRITE || head.type() == LogRecordType.PAGE_ALLOCATE) {
                 hasPhysical = true;
             }
@@ -480,7 +576,7 @@ public final class TransactionManager {
             if (next == savepointLSN) {
                 LogRecord anchor = readOwnedRecord(tx, savepointLSN);
                 validateUndoChainRecord(tx, anchor);
-                return new PreflightSummary(hasPhysical);
+                return new PreflightSummary(hasPhysical, hasCompensation);
             }
             if (next < savepointLSN) {
                 throw new InvalidSavepointException(
@@ -534,6 +630,7 @@ public final class TransactionManager {
                 }
                 case CLR -> cursor = rec.undoNextLSN();
                 case PAGE_WRITE, PAGE_ALLOCATE -> {
+                    requireStorage("undo for", tx);
                     UndoRecordHandler handler = this.undoHandler;
                     if (handler == null) {
                         throw new IllegalStateException("Missing UndoRecordHandler for " + rec.type());
