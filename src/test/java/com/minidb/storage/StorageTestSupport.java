@@ -20,6 +20,18 @@ public final class StorageTestSupport {
         return new BufferPoolManager(poolSize, new FaultyPageStore(dm, controller));
     }
 
+    public static BufferPoolManager newFaultyStrictBufferPool(
+            int poolSize,
+            DiskManager dm,
+            WalLogController walController,
+            FaultController controller
+    ) {
+        Objects.requireNonNull(dm, "dm must not be null");
+        Objects.requireNonNull(walController, "walController must not be null");
+        Objects.requireNonNull(controller, "controller must not be null");
+        return new BufferPoolManager(poolSize, new FaultyPageStore(dm, controller), walController);
+    }
+
     public static final class FaultController {
         public volatile boolean failReads;
         public volatile boolean failWrites;
@@ -49,6 +61,11 @@ public final class StorageTestSupport {
         FaultyPageStore(DiskManager delegate, FaultController controller) {
             this.delegate = delegate;
             this.controller = controller;
+        }
+
+        @Override
+        public boolean isAvailable() {
+            return !delegate.isClosed();
         }
 
         @Override
