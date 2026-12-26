@@ -39,7 +39,13 @@ public final class Tokenizer {
             Map.entry("DOUBLE", TokenType.DOUBLE),
             Map.entry("BOOLEAN", TokenType.BOOLEAN),
             Map.entry("BOOL", TokenType.BOOL),
-            Map.entry("VARCHAR", TokenType.VARCHAR)
+            Map.entry("VARCHAR", TokenType.VARCHAR),
+            Map.entry("BEGIN", TokenType.BEGIN),
+            Map.entry("COMMIT", TokenType.COMMIT),
+            Map.entry("ROLLBACK", TokenType.ROLLBACK),
+            Map.entry("SAVEPOINT", TokenType.SAVEPOINT),
+            Map.entry("RELEASE", TokenType.RELEASE),
+            Map.entry("TO", TokenType.TO)
     );
 
     private final String input;

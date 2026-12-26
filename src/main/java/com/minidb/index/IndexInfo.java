@@ -72,4 +72,8 @@ public final class IndexInfo {
         this.usable = false;
         this.tree.markUnusable();
     }
+
+    void markInconsistentOnly() {
+        this.usable = false;
+    }
 }

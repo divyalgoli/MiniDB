@@ -57,7 +57,22 @@ public final class Planner {
             case Statement.SelectStmt select -> planSelect(select, catalog);
             case Statement.UpdateStmt update -> planUpdate(update, catalog);
             case Statement.DeleteStmt delete -> planDelete(delete, catalog);
+            case Statement.BeginStmt ignored -> new LogicalPlan.LogicalBeginTx();
+            case Statement.CommitStmt ignored -> new LogicalPlan.LogicalCommitTx();
+            case Statement.RollbackStmt ignored -> new LogicalPlan.LogicalRollbackTx();
+            case Statement.SavepointStmt sp -> new LogicalPlan.LogicalSavepoint(requireSavepointName(sp.name()));
+            case Statement.RollbackToSavepointStmt sp ->
+                    new LogicalPlan.LogicalRollbackToSavepoint(requireSavepointName(sp.name()));
+            case Statement.ReleaseSavepointStmt sp ->
+                    new LogicalPlan.LogicalReleaseSavepoint(requireSavepointName(sp.name()));
         };
+    }
+
+    private static String requireSavepointName(String name) {
+        if (name == null || name.isBlank()) {
+            throw new PlanningException("Savepoint name must not be blank");
+        }
+        return name;
     }
 
     public PhysicalPlan planPhysical(LogicalPlan logical) {

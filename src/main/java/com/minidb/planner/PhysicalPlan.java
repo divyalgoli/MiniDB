@@ -20,7 +20,13 @@ public sealed interface PhysicalPlan
         PhysicalPlan.FilterPlan,
         PhysicalPlan.ProjectPlan,
         PhysicalPlan.UpdatePlan,
-        PhysicalPlan.DeletePlan {
+        PhysicalPlan.DeletePlan,
+        PhysicalPlan.BeginTxPlan,
+        PhysicalPlan.CommitTxPlan,
+        PhysicalPlan.RollbackTxPlan,
+        PhysicalPlan.SavepointPlan,
+        PhysicalPlan.RollbackToSavepointPlan,
+        PhysicalPlan.ReleaseSavepointPlan {
 
     record CreateTablePlan(String tableName, Schema schema) implements PhysicalPlan {
     }
@@ -76,5 +82,32 @@ public sealed interface PhysicalPlan
     }
 
     record DeletePlan(TableInfo table, PhysicalPlan child) implements PhysicalPlan {
+    }
+
+    record BeginTxPlan() implements PhysicalPlan {
+    }
+
+    record CommitTxPlan() implements PhysicalPlan {
+    }
+
+    record RollbackTxPlan() implements PhysicalPlan {
+    }
+
+    record SavepointPlan(String name) implements PhysicalPlan {
+        public SavepointPlan {
+            Objects.requireNonNull(name, "name must not be null");
+        }
+    }
+
+    record RollbackToSavepointPlan(String name) implements PhysicalPlan {
+        public RollbackToSavepointPlan {
+            Objects.requireNonNull(name, "name must not be null");
+        }
+    }
+
+    record ReleaseSavepointPlan(String name) implements PhysicalPlan {
+        public ReleaseSavepointPlan {
+            Objects.requireNonNull(name, "name must not be null");
+        }
     }
 }

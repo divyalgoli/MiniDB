@@ -1,40 +1,38 @@
 # MiniDB
 
-MiniDB is an educational relational database management system built from scratch in **Java 27** using custom binary `.db` storage, fixed 4096-byte pages, and standard JDK I/O (`FileChannel` and `ByteBuffer`).
+MiniDB is a relational database management system built from scratch in **Java 27** using custom binary `.db` storage, fixed 4096-byte pages, Write-Ahead Logging (`.wal`), Strict Two-Phase Locking, B+Tree indexing, and standard JDK I/O (`FileChannel` and `ByteBuffer`).
 
 ## Tech Stack
-- **Language:** Java 27
+- **Language:** Java 27 (`1.0.0`)
 - **Build Tool:** Apache Maven (`3.10.3+`)
 - **Testing:** JUnit 5 (`junit-jupiter`)
 - **Version Control:** Git
 
-## Implemented So Far
-### Phase 1 — Persistent Disk Storage
-- `com.minidb.common.Constants` (`PAGE_SIZE = 4096`, `INVALID_PAGE_ID = -1`)
-- `com.minidb.storage.DiskManager` (`FileChannel` + `ByteBuffer` page allocation, positional I/O, `force(true)`, alignment checks)
+## Implemented Architecture (Phases 1–6)
 
-### Phase 2 — Buffer Pool & Slotted Pages
-- `com.minidb.common.RID`, `Page`, `LruReplacer`, `BufferPoolManager`, `BufferPoolFullException`, `SlottedPage` (16-byte header, 8-byte slots, canonical tombstones, compaction, corruption validation)
+### Storage Engine (`com.minidb.storage`, `com.minidb.common`)
+- **Fixed-Size Page Storage (`DiskManager`):** `4096`-byte aligned page allocation, positional I/O, `force(true)`, exclusive file locking, and incomplete-tail handling.
+- **Buffer Pool & Slotted Pages (`BufferPoolManager`, `Page`, `LruReplacer`, `SlottedPage`):** Strict WAL-enforced dirty-page flushing (`walController`), `Page.markDirty()` under write-latch ownership enforcement, LRU frame eviction with victim preservation on read failure, and 16-byte slotted-page headers with 8-byte slots and canonical tombstones (`offset = 0`, `length = -1`).
 
-### Phase 3 — Data Types, Tuples, TableHeap & Persistent Catalog
-- `com.minidb.catalog`: `DataType` (permanent binary codes), `Value`, `Column`, `Schema`, `Utf8Codec`, `Tuple`, `TableHeap`, `TableIterator`, `Catalog`, `PageOwnershipRegistry`
+### Catalog, Tuples & Heap Storage (`com.minidb.catalog`)
+- **Types & Records:** `DataType` with permanent binary codes (`INT`, `BIGINT`, `DOUBLE`, `BOOLEAN`, `VARCHAR`), `Value`, `Column`, `Schema`, strict `Utf8Codec`, null bitmaps, and `Tuple` serialization up to `4072` bytes per slotted-page record.
+- **TableHeap & Persistent Catalog:** Doubly-linked `TableHeap` and `TableIterator` with Strict 2PL `[S]`/`[X]` isolation, `PageOwnershipRegistry` global page ownership tracking, and Page `0` + `catalogHeap` metadata persistence (`Catalog`).
 
-### Phase 4 — SQL Frontend, Planner, Execution Engine & CLI REPL
-- `com.minidb.sql`: `Tokenizer`, `Token`, `TokenType`, `SqlType`, sealed `Statement` & `Expression` ASTs, recursive-descent `Parser`
-- `com.minidb.planner`: `Planner`, `BoundExpression`, `LogicalPlan`, `PhysicalPlan` (type/nullability checks, widening casts, projection schema inference)
-- `com.minidb.execution`: Volcano row `Operator`s (`SeqScanOperator`, `FilterOperator`, `ProjectOperator`), `StatementExecutor`s (`Insert`, `Update`, `Delete`, `CreateTable`), `ExpressionEvaluator` (SQL 3VL & checked arithmetic), `ExecutionEngine`, `Database`
-- `com.minidb.cli`: interactive `Repl` and `Main` entry point
+### B+Tree Indexing & Query Optimizer (`com.minidb.index`, `com.minidb.planner`)
+- **Transactional B+Tree (`BPlusTree`, `LeafPage`, `InternalPage`):** Single-pin traversal supporting `poolSize >= 1`, static logical root swapping, byte-aware splits/merges/redistribution, `IndexKey`/`IndexEntry`/`IndexRange` bounds, per-tree `ReentrantReadWriteLock`, and savepoint-aware LSN page-ownership reconciliation.
+- **Index Coordination (`IndexManager`) & Optimizer:** Phase-tracked `CREATE INDEX` with provisional visibility for the creating transaction, atomic multi-index DML hooks (`onInsert`, `onUpdate`, `onDelete`), conservative table-inconsistency fail-stop handling, and rule-based `Optimizer` converting eligible predicates into `IndexScanPlan`.
 
-### Phase 5 — B+Tree Indexing & Query Optimizer
-- `com.minidb.common.PageOwnership`, `Utf8Codec`: shared page ownership interface and strict UTF-8 codec
-- `com.minidb.index`: `IndexKey`, `IndexEntry`, `IndexRange`, `BPlusTreePage`, `LeafPage`, `InternalPage`, `BPlusTree` (single-pin traversal supporting pool size `1`, byte-aware splits/merges/redistribution, `propagateSubtreeMinimumChange`, per-tree `ReentrantReadWriteLock`), `IndexMetadata`, `IndexInfo`, `IndexManager`
-- `com.minidb.sql`: `CREATE INDEX <name> ON <table> (<col>)` syntax support
-- `com.minidb.planner`: rule-based `Optimizer` rewriting eligible predicates into `IndexScanPlan` with residual filtering
-- `com.minidb.execution`: `IndexScanOperator`, `CreateIndexExecutor`, atomic table/index DML maintenance with fail-stop consistency, and per-table `ReentrantReadWriteLock` statement coordination
+### SQL Frontend, Execution & CLI REPL (`com.minidb.sql`, `com.minidb.planner`, `com.minidb.execution`, `com.minidb.cli`)
+- **Supported SQL:**
+  - **DDL:** `CREATE TABLE`, `CREATE INDEX`
+  - **DML & Queries:** `INSERT INTO`, `SELECT` (`*` or expressions, `WHERE`), `UPDATE`, `DELETE`
+  - **Transactions & Savepoints:** `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT <name>`, `ROLLBACK TO SAVEPOINT <name>`, `RELEASE SAVEPOINT <name>`
+- **Execution Engine & Database Lifecycle:** Volcano `Operator` pipeline (`SeqScanOperator`, `IndexScanOperator`, `FilterOperator`, `ProjectOperator`), checked integer arithmetic and 3-valued logic (`ExpressionEvaluator`), `Database.open()` running WAL crash recovery before opening `Catalog`/`IndexManager`, retryable & fail-stop-aware `Database.close()`, and interactive `Repl` + `Main`.
 
-## Planned Roadmap
-- **Phase 6:** Transactions, Write-Ahead Logging (WAL) & Crash Recovery
-- **Phase 7:** Graphical Database Interface
+### Transactions, WAL & Crash Recovery (`com.minidb.tx`)
+- **Strict Two-Phase Locking (`LockManager`):** Resource locks (`CATALOG` and `TABLE(tableId)`) with `SHARED`/`EXCLUSIVE` modes, upgrade priority, FIFO fresh queueing, and deterministic Wait-For Graph deadlock detection with automatic victim rollback.
+- **Write-Ahead Logging (`LogManager`, `LogRecord`, `TxPageMutator`):** Dual 40-byte WAL header slots at offsets `0` and `4096` (`8192`-byte header region), CRC32 checksums, `PAGE_ALLOCATE` forcing before disk allocation, before/after byte-diff `PAGE_WRITE` logging, and compensation log records (`CLR`).
+- **Statement Coordination & Recovery (`TxStatementCoordinator`, `PhysicalUndoHandler`, `WalAnalyzer`, `RecoveryManager`):** Automatic standalone transactions, explicit multi-statement transactions with statement-level rollback savepoints, startup `Preflight -> Analysis -> Redo -> Undo`, and commit/rollback reconciliation callbacks.
 
 ## Build & Test
 ```bash
@@ -54,3 +52,4 @@ java -cp target/classes com.minidb.cli.Main minidb.db
 - [Catalog, Tuples & TableHeap Technical Documentation](docs/catalog-and-tuples.md)
 - [SQL Frontend, Planner & Execution Documentation](docs/sql-execution.md)
 - [B+Tree Indexing & Query Optimizer Documentation](docs/btree-and-optimizer.md)
+- [Transactions, WAL & Crash Recovery Documentation](docs/transactions-and-recovery.md)

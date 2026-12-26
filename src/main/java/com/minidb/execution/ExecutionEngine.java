@@ -6,22 +6,28 @@ import com.minidb.catalog.TableInfo;
 import com.minidb.catalog.Tuple;
 import com.minidb.index.IndexManager;
 import com.minidb.planner.PhysicalPlan;
+import com.minidb.tx.LockResource;
+import com.minidb.tx.Transaction;
+import com.minidb.tx.TransactionException;
+import com.minidb.tx.TransactionManager;
+import com.minidb.tx.TxRuntime;
+import com.minidb.tx.TxStatementCoordinator;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Executes {@link PhysicalPlan} trees, dispatching {@code SELECT} plans through Volcano
- * {@link Operator} pipelines and DML/DDL plans through dedicated {@link StatementExecutor}s
- * under per-table statement coordination locks.
+ * {@link Operator} pipelines and DML/DDL/transaction-control plans through {@link TxStatementCoordinator}
+ * and {@link TransactionManager}.
  */
 public final class ExecutionEngine {
 
     private final Catalog catalog;
     private final IndexManager indexManager;
+    private final TxRuntime txRuntime;
 
     public ExecutionEngine(Catalog catalog) {
         this(catalog, null);
@@ -30,11 +36,48 @@ public final class ExecutionEngine {
     public ExecutionEngine(Catalog catalog, IndexManager indexManager) {
         this.catalog = Objects.requireNonNull(catalog, "catalog must not be null");
         this.indexManager = indexManager;
+        this.txRuntime = catalog.getTxRuntime();
     }
 
     public ExecutionResult execute(PhysicalPlan plan) throws IOException {
         Objects.requireNonNull(plan, "plan must not be null");
         return switch (plan) {
+            case PhysicalPlan.BeginTxPlan ignored -> {
+                requireTxManager().begin(true);
+                yield new DdlResult("Transaction begun.");
+            }
+            case PhysicalPlan.CommitTxPlan ignored -> {
+                TransactionManager txManager = requireTxManager();
+                Transaction tx = requireExplicitActiveTx(txManager);
+                txManager.commit(tx);
+                yield new DdlResult("Transaction committed.");
+            }
+            case PhysicalPlan.RollbackTxPlan ignored -> {
+                TransactionManager txManager = requireTxManager();
+                Transaction tx = requireExplicitActiveTx(txManager);
+                txManager.rollback(tx);
+                yield new DdlResult("Transaction rolled back.");
+            }
+            case PhysicalPlan.SavepointPlan sp -> {
+                TransactionManager txManager = requireTxManager();
+                Transaction tx = requireExplicitActiveTx(txManager);
+                tx.createSavepoint(sp.name());
+                yield new DdlResult("Savepoint '" + sp.name() + "' created.");
+            }
+            case PhysicalPlan.RollbackToSavepointPlan sp -> {
+                TransactionManager txManager = requireTxManager();
+                Transaction tx = requireExplicitActiveTx(txManager);
+                long targetLsn = tx.getSavepointLsn(sp.name());
+                txManager.rollbackTo(tx, targetLsn);
+                tx.retainSavepointsThrough(sp.name());
+                yield new DdlResult("Rolled back to savepoint '" + sp.name() + "'.");
+            }
+            case PhysicalPlan.ReleaseSavepointPlan sp -> {
+                TransactionManager txManager = requireTxManager();
+                Transaction tx = requireExplicitActiveTx(txManager);
+                tx.releaseSavepoint(sp.name());
+                yield new DdlResult("Savepoint '" + sp.name() + "' released.");
+            }
             case PhysicalPlan.CreateTablePlan create -> new CreateTableExecutor(create, catalog).execute();
             case PhysicalPlan.CreateIndexPlan createIndex -> {
                 if (indexManager == null) {
@@ -78,27 +121,42 @@ public final class ExecutionEngine {
         T run() throws IOException;
     }
 
-    private ExecutionResult executeWrite(int tableId, IoAction<ExecutionResult> action) throws IOException {
-        ReentrantReadWriteLock lock = catalog.getTableStatementLock(tableId);
-        lock.writeLock().lock();
-        try {
-            return action.run();
-        } finally {
-            lock.writeLock().unlock();
+    private TransactionManager requireTxManager() {
+        if (txRuntime == null) {
+            throw new IllegalStateException("SQL transaction statements require a WAL-backed database");
         }
+        return txRuntime.manager();
+    }
+
+    private static Transaction requireExplicitActiveTx(TransactionManager txManager) {
+        Transaction tx = txManager.requireActiveTransaction();
+        if (!tx.isExplicit()) {
+            throw new TransactionException("Current transaction is not an explicit SQL transaction");
+        }
+        return tx;
+    }
+
+    private ExecutionResult executeWrite(int tableId, IoAction<ExecutionResult> action) throws IOException {
+        return TxStatementCoordinator.executeWrite(
+                txRuntime,
+                LockResource.table(tableId),
+                catalog.getTableStatementLock(tableId),
+                action::run
+        );
     }
 
     private QueryResult executeRead(PhysicalPlan plan, int tableId, Schema outputSchema) throws IOException {
-        ReentrantReadWriteLock lock = catalog.getTableStatementLock(tableId);
-        lock.readLock().lock();
-        try {
-            if (indexManager != null) {
-                indexManager.ensureTableConsistent(tableId);
-            }
-            return executeSelect(plan, outputSchema);
-        } finally {
-            lock.readLock().unlock();
-        }
+        return TxStatementCoordinator.executeRead(
+                txRuntime,
+                LockResource.table(tableId),
+                catalog.getTableStatementLock(tableId),
+                () -> {
+                    if (indexManager != null) {
+                        indexManager.ensureTableConsistent(tableId);
+                    }
+                    return executeSelect(plan, outputSchema);
+                }
+        );
     }
 
     private QueryResult executeSelect(PhysicalPlan plan, Schema outputSchema) throws IOException {

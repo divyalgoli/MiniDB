@@ -12,7 +12,13 @@ public sealed interface Statement
         Statement.InsertStmt,
         Statement.SelectStmt,
         Statement.UpdateStmt,
-        Statement.DeleteStmt {
+        Statement.DeleteStmt,
+        Statement.BeginStmt,
+        Statement.CommitStmt,
+        Statement.RollbackStmt,
+        Statement.SavepointStmt,
+        Statement.RollbackToSavepointStmt,
+        Statement.ReleaseSavepointStmt {
 
     record ColumnDef(String name, SqlType type, Integer varcharLength, boolean nullable) {
         public ColumnDef {
@@ -73,6 +79,33 @@ public sealed interface Statement
     record DeleteStmt(String tableName, Expression whereClause) implements Statement {
         public DeleteStmt {
             Objects.requireNonNull(tableName, "tableName must not be null");
+        }
+    }
+
+    record BeginStmt() implements Statement {
+    }
+
+    record CommitStmt() implements Statement {
+    }
+
+    record RollbackStmt() implements Statement {
+    }
+
+    record SavepointStmt(String name) implements Statement {
+        public SavepointStmt {
+            Objects.requireNonNull(name, "name must not be null");
+        }
+    }
+
+    record RollbackToSavepointStmt(String name) implements Statement {
+        public RollbackToSavepointStmt {
+            Objects.requireNonNull(name, "name must not be null");
+        }
+    }
+
+    record ReleaseSavepointStmt(String name) implements Statement {
+        public ReleaseSavepointStmt {
+            Objects.requireNonNull(name, "name must not be null");
         }
     }
 }

@@ -91,4 +91,28 @@ class ParserTest {
         assertThrows(SqlParseException.class, () -> Parser.parseStatement("CREATE VIEW v"));
         assertThrows(SqlParseException.class, () -> Parser.parseStatement("CREATE INDEX idx users (a)"));
     }
+
+    @Test
+    void parsesTransactionControlStatementsAndRejectsMalformedVariants() {
+        List<Statement> script = Parser.parseScript("""
+                BEGIN;
+                SAVEPOINT sp_one;
+                ROLLBACK TO SAVEPOINT sp_one;
+                RELEASE SAVEPOINT sp_one;
+                COMMIT;
+                ROLLBACK;
+                """);
+        assertEquals(6, script.size());
+        assertInstanceOf(Statement.BeginStmt.class, script.get(0));
+        assertEquals("sp_one", assertInstanceOf(Statement.SavepointStmt.class, script.get(1)).name());
+        assertEquals("sp_one", assertInstanceOf(Statement.RollbackToSavepointStmt.class, script.get(2)).name());
+        assertEquals("sp_one", assertInstanceOf(Statement.ReleaseSavepointStmt.class, script.get(3)).name());
+        assertInstanceOf(Statement.CommitStmt.class, script.get(4));
+        assertInstanceOf(Statement.RollbackStmt.class, script.get(5));
+
+        assertThrows(SqlParseException.class, () -> Parser.parseStatement("SAVEPOINT"));
+        assertThrows(SqlParseException.class, () -> Parser.parseStatement("ROLLBACK TO sp1"));
+        assertThrows(SqlParseException.class, () -> Parser.parseStatement("RELEASE sp1"));
+        assertThrows(SqlParseException.class, () -> Parser.parseStatement("BEGIN extra"));
+    }
 }

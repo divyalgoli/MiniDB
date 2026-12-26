@@ -79,6 +79,12 @@ public final class Optimizer {
                 }
                 yield new PhysicalPlan.DeletePlan(delete.table(), optimize(delete.child(), indexManager));
             }
+            case LogicalPlan.LogicalBeginTx ignored -> new PhysicalPlan.BeginTxPlan();
+            case LogicalPlan.LogicalCommitTx ignored -> new PhysicalPlan.CommitTxPlan();
+            case LogicalPlan.LogicalRollbackTx ignored -> new PhysicalPlan.RollbackTxPlan();
+            case LogicalPlan.LogicalSavepoint sp -> new PhysicalPlan.SavepointPlan(sp.name());
+            case LogicalPlan.LogicalRollbackToSavepoint sp -> new PhysicalPlan.RollbackToSavepointPlan(sp.name());
+            case LogicalPlan.LogicalReleaseSavepoint sp -> new PhysicalPlan.ReleaseSavepointPlan(sp.name());
         };
     }
 

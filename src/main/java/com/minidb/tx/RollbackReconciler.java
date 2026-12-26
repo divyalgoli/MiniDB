@@ -16,4 +16,12 @@ public interface RollbackReconciler {
      * @param fullRollback {@code true} for full abort/rollback, {@code false} for {@code rollbackTo}
      */
     void reconcileAfterRollback(Transaction tx, boolean fullRollback) throws IOException;
+
+    /**
+     * Savepoint-aware variant receiving {@code targetLSN} ({@code savepointLSN} on {@code rollbackTo},
+     * or {@code tx.getBeginLSN()} on full rollback).
+     */
+    default void reconcileAfterRollback(Transaction tx, boolean fullRollback, long targetLSN) throws IOException {
+        reconcileAfterRollback(tx, fullRollback);
+    }
 }

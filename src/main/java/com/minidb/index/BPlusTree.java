@@ -6,6 +6,18 @@ import com.minidb.common.PageOwnership;
 import com.minidb.common.RID;
 import com.minidb.storage.BufferPoolManager;
 import com.minidb.storage.Page;
+import com.minidb.tx.AllocationResult;
+import com.minidb.tx.CommitReconciler;
+import com.minidb.tx.DirectTxPolicy;
+import com.minidb.tx.LockMode;
+import com.minidb.tx.LockResource;
+import com.minidb.tx.PageEdit;
+import com.minidb.tx.RollbackReconciler;
+import com.minidb.tx.Transaction;
+import com.minidb.tx.TransactionManager;
+import com.minidb.tx.TransactionState;
+import com.minidb.tx.TxPageMutator;
+import com.minidb.tx.TxRuntime;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -24,11 +36,19 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * At most one {@link Page} frame is pinned at any instant, allowing trees taller than the
  * buffer pool (including {@code poolSize == 1}).
  */
-public final class BPlusTree {
+public final class BPlusTree implements AutoCloseable {
 
     @FunctionalInterface
     public interface RootChangeListener {
         void onRootChanged(int newRootPageId) throws IOException;
+    }
+
+    private enum EventKind {
+        ALLOCATE,
+        RETIRE
+    }
+
+    private record OwnershipEvent(EventKind kind, int pageId, long walLSN) {
     }
 
     private final BufferPoolManager bpm;
@@ -37,23 +57,57 @@ public final class BPlusTree {
     private final ReentrantReadWriteLock treeLock = new ReentrantReadWriteLock();
     private final RootChangeListener rootChangeListener;
     private final Set<Integer> livePages = new HashSet<>();
+    private final TxRuntime txRuntime;
+    private final LockResource lockResource;
+    private final DirectTxPolicy txPolicy;
+    private final List<OwnershipEvent> ownershipJournal = new ArrayList<>();
+    private final RollbackReconciler registeredRollbackReconciler;
+    private final CommitReconciler registeredCommitReconciler;
 
-    private int rootPageId;
-    private boolean unusable;
+    private final int rootPageId;
+    private long activeTxnId = -1L;
+    private boolean closed = false;
+    private boolean unusable = false;
 
     private BPlusTree(
             BufferPoolManager bpm,
             DataType keyType,
             int rootPageId,
             PageOwnership pageOwnership,
-            RootChangeListener rootChangeListener
+            RootChangeListener rootChangeListener,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy,
+            boolean registerReconciler
     ) {
         this.bpm = bpm;
         this.keyType = keyType;
         this.rootPageId = rootPageId;
         this.pageOwnership = pageOwnership;
         this.rootChangeListener = rootChangeListener;
-        this.unusable = false;
+        this.txRuntime = txRuntime;
+        this.lockResource = lockResource;
+        this.txPolicy = txPolicy;
+        if (txRuntime != null && registerReconciler) {
+            this.registeredRollbackReconciler = new RollbackReconciler() {
+                @Override
+                public void reconcileAfterRollback(Transaction tx, boolean fullRollback) throws IOException {
+                    BPlusTree.this.reconcileAfterRollback(tx, fullRollback);
+                }
+
+                @Override
+                public void reconcileAfterRollback(Transaction tx, boolean fullRollback, long targetLSN)
+                        throws IOException {
+                    BPlusTree.this.reconcileAfterRollback(tx, fullRollback, targetLSN);
+                }
+            };
+            this.registeredCommitReconciler = this::reconcileAfterCommit;
+            txRuntime.manager().addRollbackReconciler(this.registeredRollbackReconciler);
+            txRuntime.manager().addCommitReconciler(this.registeredCommitReconciler);
+        } else {
+            this.registeredRollbackReconciler = null;
+            this.registeredCommitReconciler = null;
+        }
     }
 
     public static BPlusTree create(
@@ -70,33 +124,138 @@ public final class BPlusTree {
             PageOwnership pageOwnership,
             RootChangeListener rootChangeListener
     ) throws IOException {
+        return create(bpm, keyType, pageOwnership, rootChangeListener, null, null, DirectTxPolicy.NONE, false);
+    }
+
+    public static BPlusTree create(
+            BufferPoolManager bpm,
+            DataType keyType,
+            PageOwnership pageOwnership,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy
+    ) throws IOException {
+        return create(bpm, keyType, pageOwnership, newRoot -> { }, txRuntime, lockResource, txPolicy, true);
+    }
+
+    static BPlusTree create(
+            BufferPoolManager bpm,
+            DataType keyType,
+            PageOwnership pageOwnership,
+            RootChangeListener rootChangeListener,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy,
+            boolean registerReconciler
+    ) throws IOException {
         Objects.requireNonNull(bpm, "bpm must not be null");
         Objects.requireNonNull(keyType, "keyType must not be null");
         Objects.requireNonNull(pageOwnership, "pageOwnership must not be null");
         Objects.requireNonNull(rootChangeListener, "rootChangeListener must not be null");
+        validateTxConfig(bpm, txRuntime, lockResource, txPolicy);
 
-        Page rootPage = bpm.newPage();
-        int rootId = rootPage.getPageId();
-        boolean claimed = false;
-        try {
-            pageOwnership.claimPage(rootId);
-            claimed = true;
-            rootPage.lockWrite();
+        if (txRuntime == null) {
+            Page rootPage = bpm.newPage();
+            int rootId = rootPage.getPageId();
+            boolean claimed = false;
             try {
-                LeafPage.init(rootPage, keyType, Constants.INVALID_PAGE_ID);
+                pageOwnership.claimPage(rootId);
+                claimed = true;
+                rootPage.lockWrite();
+                try {
+                    LeafPage.init(rootPage, keyType, Constants.INVALID_PAGE_ID);
+                } finally {
+                    rootPage.unlockWrite();
+                }
+                BPlusTree tree = new BPlusTree(
+                        bpm, keyType, rootId, pageOwnership, rootChangeListener,
+                        null, null, DirectTxPolicy.NONE, false
+                );
+                tree.livePages.add(rootId);
+                return tree;
+            } catch (RuntimeException | Error ex) {
+                if (claimed) {
+                    pageOwnership.releasePage(rootId);
+                }
+                throw ex;
             } finally {
-                rootPage.unlockWrite();
+                bpm.unpinPage(rootId, false);
             }
-            BPlusTree tree = new BPlusTree(bpm, keyType, rootId, pageOwnership, rootChangeListener);
-            tree.livePages.add(rootId);
+        }
+
+        TransactionManager txManager = txRuntime.manager();
+        Transaction existing = txManager.currentTransaction().orElse(null);
+        boolean ownedTx = existing == null;
+        Transaction tx = ownedTx ? txManager.begin(false) : txManager.requireActiveTransaction();
+        long savepoint = tx.getLastLSN();
+        int[] allocatedRootId = {Constants.INVALID_PAGE_ID};
+        boolean[] claimed = {false};
+        BPlusTree tree = null;
+        try {
+            if (txManager.getLockManager().getHeldMode(tx.getId(), lockResource).orElse(null) != LockMode.EXCLUSIVE) {
+                txManager.acquireExclusiveLock(tx, lockResource);
+            }
+            AllocationResult<Void> alloc = txRuntime.mutator().allocate(tx, lockResource, scratch -> {
+                LeafPage.init(scratch, keyType, Constants.INVALID_PAGE_ID);
+                return null;
+            });
+            allocatedRootId[0] = alloc.pageId();
+            pageOwnership.claimPage(allocatedRootId[0]);
+            claimed[0] = true;
+
+            tree = new BPlusTree(
+                    bpm, keyType, allocatedRootId[0], pageOwnership, rootChangeListener,
+                    txRuntime, lockResource, txPolicy, registerReconciler
+            );
+            tree.treeLock.writeLock().lock();
+            try {
+                tree.livePages.add(allocatedRootId[0]);
+                tree.activeTxnId = tx.getId().value();
+                tree.ownershipJournal.add(new OwnershipEvent(EventKind.ALLOCATE, allocatedRootId[0], alloc.allocLSN()));
+            } finally {
+                tree.treeLock.writeLock().unlock();
+            }
+
+            if (ownedTx) {
+                txManager.commit(tx);
+            }
             return tree;
-        } catch (RuntimeException | Error ex) {
-            if (claimed) {
-                pageOwnership.releasePage(rootId);
+        } catch (IOException | RuntimeException | Error ex) {
+            handleTxFailure(txManager, tx, ownedTx, savepoint, ex);
+            boolean cleanRollback = !txManager.isFailStop()
+                    && (ownedTx
+                            ? tx.getState() == TransactionState.ABORTED
+                            : (tx.getState() == TransactionState.ACTIVE && !txManager.isDeferredStatementRollback()));
+            if (cleanRollback) {
+                if (tree != null && !registerReconciler) {
+                    try {
+                        tree.reconcileAfterRollback(tx, ownedTx, savepoint);
+                    } catch (Throwable rbEx) {
+                        ex.addSuppressed(rbEx);
+                    }
+                } else if (tree == null && claimed[0]) {
+                    try {
+                        if (readPageMagic(bpm, allocatedRootId[0]) != 0) {
+                            ex.addSuppressed(new IllegalStateException(
+                                    "Rolled-back B+Tree root page " + allocatedRootId[0]
+                                            + " is still initialized on disk"
+                            ));
+                        } else {
+                            pageOwnership.releasePage(allocatedRootId[0]);
+                        }
+                    } catch (Throwable cleanupEx) {
+                        ex.addSuppressed(cleanupEx);
+                    }
+                }
+            }
+            if (tree != null) {
+                if (ownedTx) {
+                    tree.closeSilentlyOnAbort(ex);
+                } else if (txManager.isFailStop()) {
+                    tree.markUnusable();
+                }
             }
             throw ex;
-        } finally {
-            bpm.unpinPage(rootId, false);
         }
     }
 
@@ -116,27 +275,95 @@ public final class BPlusTree {
             PageOwnership pageOwnership,
             RootChangeListener rootChangeListener
     ) throws IOException {
+        return open(bpm, keyType, rootPageId, pageOwnership, rootChangeListener, null, null, DirectTxPolicy.NONE, false);
+    }
+
+    public static BPlusTree open(
+            BufferPoolManager bpm,
+            DataType keyType,
+            int rootPageId,
+            PageOwnership pageOwnership,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy
+    ) throws IOException {
+        return open(bpm, keyType, rootPageId, pageOwnership, newRoot -> { },
+                txRuntime, lockResource, txPolicy, true);
+    }
+
+    static BPlusTree open(
+            BufferPoolManager bpm,
+            DataType keyType,
+            int rootPageId,
+            PageOwnership pageOwnership,
+            RootChangeListener rootChangeListener,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy,
+            boolean registerReconciler
+    ) throws IOException {
         Objects.requireNonNull(bpm, "bpm must not be null");
         Objects.requireNonNull(keyType, "keyType must not be null");
         Objects.requireNonNull(pageOwnership, "pageOwnership must not be null");
         Objects.requireNonNull(rootChangeListener, "rootChangeListener must not be null");
+        validateTxConfig(bpm, txRuntime, lockResource, txPolicy);
         if (rootPageId < 0) {
             throw new IllegalArgumentException("rootPageId must be >= 0, got " + rootPageId);
         }
 
-        BPlusTree tree = new BPlusTree(bpm, keyType, rootPageId, pageOwnership, rootChangeListener);
+        BPlusTree tree = new BPlusTree(
+                bpm, keyType, rootPageId, pageOwnership, rootChangeListener,
+                txRuntime, lockResource, txPolicy, false
+        );
         tree.validateAndClaimTree();
+        if (txRuntime != null && registerReconciler) {
+            return new BPlusTree(
+                    bpm, keyType, rootPageId, pageOwnership, rootChangeListener,
+                    txRuntime, lockResource, txPolicy, tree.livePages, true
+            );
+        }
         return tree;
+    }
+
+    private BPlusTree(
+            BufferPoolManager bpm,
+            DataType keyType,
+            int rootPageId,
+            PageOwnership pageOwnership,
+            RootChangeListener rootChangeListener,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy,
+            Set<Integer> initialLivePages,
+            boolean registerReconciler
+    ) {
+        this(bpm, keyType, rootPageId, pageOwnership, rootChangeListener,
+                txRuntime, lockResource, txPolicy, registerReconciler);
+        this.livePages.addAll(initialLivePages);
     }
 
     public DataType getKeyType() {
         return keyType;
     }
 
+    public TxRuntime getTxRuntime() {
+        return txRuntime;
+    }
+
     public int getRootPageId() {
         treeLock.readLock().lock();
         try {
+            ensureOperational();
             return rootPageId;
+        } finally {
+            treeLock.readLock().unlock();
+        }
+    }
+
+    public boolean isClosed() {
+        treeLock.readLock().lock();
+        try {
+            return closed;
         } finally {
             treeLock.readLock().unlock();
         }
@@ -145,7 +372,7 @@ public final class BPlusTree {
     public boolean isUnusable() {
         treeLock.readLock().lock();
         try {
-            return unusable;
+            return unusable || (txRuntime != null && txRuntime.manager().isFailStop());
         } finally {
             treeLock.readLock().unlock();
         }
@@ -158,6 +385,43 @@ public final class BPlusTree {
         } finally {
             treeLock.writeLock().unlock();
         }
+    }
+
+    /**
+     * Closes this standalone handle and unregisters its transaction callbacks. Refuses closure while
+     * an active transaction owns uncommitted or savepoint-active state on this tree.
+     */
+    @Override
+    public void close() {
+        treeLock.writeLock().lock();
+        try {
+            if (closed) {
+                return;
+            }
+            if (activeTxnId != -1L) {
+                throw new IllegalStateException(
+                        "Cannot close BPlusTree while transaction " + activeTxnId + " is still active"
+                );
+            }
+            closed = true;
+        } finally {
+            treeLock.writeLock().unlock();
+        }
+        unregisterCallbacks();
+    }
+
+    void closeOnFailStop() {
+        if (txRuntime == null || !txRuntime.manager().isFailStop()) {
+            throw new IllegalStateException("closeOnFailStop requires a fail-stopped TransactionManager");
+        }
+        treeLock.writeLock().lock();
+        try {
+            this.unusable = true;
+            this.closed = true;
+        } finally {
+            treeLock.writeLock().unlock();
+        }
+        unregisterCallbacks();
     }
 
     /**
@@ -181,66 +445,73 @@ public final class BPlusTree {
             validateKeyType(range.highKey());
         }
 
-        treeLock.readLock().lock();
-        try {
-            ensureUsable();
-            if (range.isStaticallyEmpty()) {
-                return List.of();
+        if (txRuntime == null) {
+            treeLock.readLock().lock();
+            try {
+                ensureOperational();
+                return rangeScanLocked(range);
+            } finally {
+                treeLock.readLock().unlock();
             }
-
-            List<RID> results = new ArrayList<>();
-            int leafId = range.lowKey() == null
-                    ? findLeftmostLeaf()
-                    : findLeafForKeyBound(range.lowKey(), range.lowInclusive());
-
-            int currentLeafId = leafId;
-            Set<Integer> visitedLeaves = new HashSet<>();
-            boolean firstLeaf = true;
-
-            while (currentLeafId != Constants.INVALID_PAGE_ID) {
-                if (!visitedLeaves.add(currentLeafId)) {
-                    throw new IllegalStateException("Cycle detected in B+Tree leaf links at page " + currentLeafId);
-                }
-
-                List<IndexEntry> entries;
-                int nextLeafId;
-                Page page = bpm.fetchPage(currentLeafId);
-                try {
-                    page.lockRead();
-                    try {
-                        LeafPage leaf = LeafPage.open(page, keyType);
-                        entries = leaf.getAllEntries();
-                        nextLeafId = leaf.getNextPageId();
-                    } finally {
-                        page.unlockRead();
-                    }
-                } finally {
-                    bpm.unpinPage(currentLeafId, false);
-                }
-
-                int startIdx = 0;
-                if (firstLeaf && range.lowKey() != null) {
-                    startIdx = findFirstIndexInList(entries, range.lowKey(), range.lowInclusive());
-                }
-                firstLeaf = false;
-
-                for (int i = startIdx; i < entries.size(); i++) {
-                    IndexEntry entry = entries.get(i);
-                    if (range.highKey() != null) {
-                        int cmp = entry.key().compareTo(range.highKey());
-                        boolean exceeds = range.highInclusive() ? cmp > 0 : cmp >= 0;
-                        if (exceeds) {
-                            return results;
-                        }
-                    }
-                    results.add(entry.rid());
-                }
-                currentLeafId = nextLeafId;
-            }
-            return results;
-        } finally {
-            treeLock.readLock().unlock();
         }
+        return runInTx(LockMode.SHARED, () -> rangeScanLocked(range));
+    }
+
+    private List<RID> rangeScanLocked(IndexRange range) throws IOException {
+        if (range.isStaticallyEmpty()) {
+            return List.of();
+        }
+
+        List<RID> results = new ArrayList<>();
+        int leafId = range.lowKey() == null
+                ? findLeftmostLeaf()
+                : findLeafForKeyBound(range.lowKey(), range.lowInclusive());
+
+        int currentLeafId = leafId;
+        Set<Integer> visitedLeaves = new HashSet<>();
+        boolean firstLeaf = true;
+
+        while (currentLeafId != Constants.INVALID_PAGE_ID) {
+            if (!visitedLeaves.add(currentLeafId)) {
+                throw new IllegalStateException("Cycle detected in B+Tree leaf links at page " + currentLeafId);
+            }
+
+            List<IndexEntry> entries;
+            int nextLeafId;
+            Page page = bpm.fetchPage(currentLeafId);
+            try {
+                page.lockRead();
+                try {
+                    LeafPage leaf = LeafPage.open(page, keyType);
+                    entries = leaf.getAllEntries();
+                    nextLeafId = leaf.getNextPageId();
+                } finally {
+                    page.unlockRead();
+                }
+            } finally {
+                bpm.unpinPage(currentLeafId, false);
+            }
+
+            int startIdx = 0;
+            if (firstLeaf && range.lowKey() != null) {
+                startIdx = findFirstIndexInList(entries, range.lowKey(), range.lowInclusive());
+            }
+            firstLeaf = false;
+
+            for (int i = startIdx; i < entries.size(); i++) {
+                IndexEntry entry = entries.get(i);
+                if (range.highKey() != null) {
+                    int cmp = entry.key().compareTo(range.highKey());
+                    boolean exceeds = range.highInclusive() ? cmp > 0 : cmp >= 0;
+                    if (exceeds) {
+                        return results;
+                    }
+                }
+                results.add(entry.rid());
+            }
+            currentLeafId = nextLeafId;
+        }
+        return results;
     }
 
     /**
@@ -249,7 +520,7 @@ public final class BPlusTree {
     public List<IndexEntry> scanAllEntries() throws IOException {
         treeLock.readLock().lock();
         try {
-            ensureUsable();
+            ensureOperational();
             List<IndexEntry> results = new ArrayList<>();
             int currentLeafId = findLeftmostLeaf();
             Set<Integer> visited = new HashSet<>();
@@ -288,44 +559,53 @@ public final class BPlusTree {
         validateKeyType(key);
 
         IndexEntry entry = new IndexEntry(key, rid);
-        treeLock.writeLock().lock();
-        try {
-            ensureUsable();
-            int leafPageId = findLeafForEntry(entry);
-
-            boolean inserted;
-            List<IndexEntry> existingEntries = null;
-            int parentId = Constants.INVALID_PAGE_ID;
-            int prevId = Constants.INVALID_PAGE_ID;
-            int nextId = Constants.INVALID_PAGE_ID;
-
-            Page leafPage = bpm.fetchPage(leafPageId);
+        if (txRuntime == null) {
+            treeLock.writeLock().lock();
             try {
-                leafPage.lockWrite();
-                try {
-                    LeafPage leaf = LeafPage.open(leafPage, keyType);
-                    inserted = leaf.insertEntry(entry);
-                    if (!inserted) {
-                        existingEntries = leaf.getAllEntries();
-                        parentId = leaf.getParentPageId();
-                        prevId = leaf.getPrevPageId();
-                        nextId = leaf.getNextPageId();
-                    }
-                } finally {
-                    leafPage.unlockWrite();
-                }
+                ensureOperational();
+                insertLocked(entry);
             } finally {
-                bpm.unpinPage(leafPageId, false);
+                treeLock.writeLock().unlock();
             }
-
-            if (inserted) {
-                return;
-            }
-
-            splitLeafAndInsert(leafPageId, existingEntries, parentId, prevId, nextId, entry);
-        } finally {
-            treeLock.writeLock().unlock();
+            return;
         }
+
+        runInExclusiveTx(() -> {
+            insertLocked(entry);
+            return null;
+        });
+    }
+
+    private void insertLocked(IndexEntry entry) throws IOException {
+        int leafPageId = findLeafForEntry(entry);
+
+        LeafInsertAttempt attempt = mutatePage(leafPageId, scratch -> {
+            LeafPage leaf = LeafPage.open(scratch, keyType);
+            if (leaf.insertEntry(entry)) {
+                return new LeafInsertAttempt(true, null, Constants.INVALID_PAGE_ID,
+                        Constants.INVALID_PAGE_ID, Constants.INVALID_PAGE_ID);
+            }
+            return new LeafInsertAttempt(
+                    false,
+                    leaf.getAllEntries(),
+                    leaf.getParentPageId(),
+                    leaf.getPrevPageId(),
+                    leaf.getNextPageId()
+            );
+        });
+
+        if (attempt.inserted()) {
+            return;
+        }
+
+        splitLeafAndInsert(
+                leafPageId,
+                attempt.existingEntries(),
+                attempt.parentId(),
+                attempt.prevId(),
+                attempt.nextId(),
+                entry
+        );
     }
 
     /**
@@ -338,54 +618,49 @@ public final class BPlusTree {
         validateKeyType(key);
 
         IndexEntry target = new IndexEntry(key, rid);
-        treeLock.writeLock().lock();
-        try {
-            ensureUsable();
-            int leafPageId = findLeafForEntry(target);
-
-            boolean deleted;
-            boolean firstEntryChanged = false;
-            int parentId;
-            int entryCountAfter;
-            int usedBytesAfter;
-
-            Page leafPage = bpm.fetchPage(leafPageId);
+        if (txRuntime == null) {
+            treeLock.writeLock().lock();
             try {
-                leafPage.lockWrite();
-                try {
-                    LeafPage leaf = LeafPage.open(leafPage, keyType);
-                    int idx = leaf.findEntryIndex(target);
-                    if (idx < 0) {
-                        return false;
-                    }
-                    firstEntryChanged = (idx == 0);
-                    deleted = leaf.deleteEntry(target);
-                    parentId = leaf.getParentPageId();
-                    entryCountAfter = leaf.getEntryCount();
-                    usedBytesAfter = leaf.compactAndGetUsedBytes();
-                } finally {
-                    leafPage.unlockWrite();
-                }
+                ensureOperational();
+                return deleteLocked(target);
             } finally {
-                bpm.unpinPage(leafPageId, false);
+                treeLock.writeLock().unlock();
             }
-
-            if (!deleted) {
-                return false;
-            }
-            if (parentId == Constants.INVALID_PAGE_ID) {
-                return true;
-            }
-
-            if (entryCountAfter == 0 || usedBytesAfter < LeafPage.PREFERRED_MIN_BYTES) {
-                rebalanceLeaf(leafPageId, firstEntryChanged);
-            } else if (firstEntryChanged) {
-                propagateSubtreeMinimumChange(leafPageId);
-            }
-            return true;
-        } finally {
-            treeLock.writeLock().unlock();
         }
+
+        return runInExclusiveTx(() -> deleteLocked(target));
+    }
+
+    private boolean deleteLocked(IndexEntry target) throws IOException {
+        int leafPageId = findLeafForEntry(target);
+
+        LeafDeleteAttempt attempt = mutatePage(leafPageId, scratch -> {
+            LeafPage leaf = LeafPage.open(scratch, keyType);
+            int idx = leaf.findEntryIndex(target);
+            if (idx < 0) {
+                return new LeafDeleteAttempt(false, false, Constants.INVALID_PAGE_ID, 0, 0);
+            }
+            boolean firstEntryChanged = (idx == 0);
+            boolean deleted = leaf.deleteEntry(target);
+            int parentId = leaf.getParentPageId();
+            int entryCountAfter = leaf.getEntryCount();
+            int usedBytesAfter = leaf.compactAndGetUsedBytes();
+            return new LeafDeleteAttempt(deleted, firstEntryChanged, parentId, entryCountAfter, usedBytesAfter);
+        });
+
+        if (!attempt.deleted()) {
+            return false;
+        }
+        if (attempt.parentId() == Constants.INVALID_PAGE_ID) {
+            return true;
+        }
+
+        if (attempt.entryCountAfter() == 0 || attempt.usedBytesAfter() < LeafPage.PREFERRED_MIN_BYTES) {
+            rebalanceLeaf(leafPageId, attempt.firstEntryChanged());
+        } else if (attempt.firstEntryChanged()) {
+            propagateSubtreeMinimumChange(leafPageId);
+        }
+        return true;
     }
 
     /**
@@ -394,7 +669,7 @@ public final class BPlusTree {
     public void validateStructure() throws IOException {
         treeLock.readLock().lock();
         try {
-            ensureUsable();
+            ensureOperational();
             Set<Integer> visited = new HashSet<>();
             List<Integer> leafOrder = new ArrayList<>();
             validateSubtree(rootPageId, Constants.INVALID_PAGE_ID, null, null, visited, leafOrder);
@@ -673,55 +948,45 @@ public final class BPlusTree {
         List<IndexEntry> leftEntries = new ArrayList<>(combined.subList(0, splitIdx));
         List<IndexEntry> rightEntries = new ArrayList<>(combined.subList(splitIdx, combined.size()));
 
-        Page rightPage = bpm.newPage();
-        int rightLeafId = rightPage.getPageId();
-        boolean claimed = false;
-        try {
-            pageOwnership.claimPage(rightLeafId);
-            claimed = true;
-            livePages.add(rightLeafId);
-            rightPage.lockWrite();
-            try {
-                LeafPage rightLeaf = LeafPage.init(rightPage, keyType, parentId);
-                rightLeaf.rewrite(rightEntries, parentId, leftLeafId, oldNextId);
-            } finally {
-                rightPage.unlockWrite();
-            }
-        } catch (RuntimeException | Error ex) {
-            if (claimed) {
-                livePages.remove(rightLeafId);
-                pageOwnership.releasePage(rightLeafId);
-            }
-            throw ex;
-        } finally {
-            bpm.unpinPage(rightLeafId, false);
+        if (parentId == Constants.INVALID_PAGE_ID) {
+            // Static logical root: keep rootPageId fixed and push split leaves down as its children.
+            int leftChildId = allocNewPage(scratch -> {
+                LeafPage.init(scratch, keyType, leftLeafId)
+                        .rewrite(leftEntries, leftLeafId, Constants.INVALID_PAGE_ID, Constants.INVALID_PAGE_ID);
+                return null;
+            });
+            int rightChildId = allocNewPage(scratch -> {
+                LeafPage.init(scratch, keyType, leftLeafId)
+                        .rewrite(rightEntries, leftLeafId, leftChildId, Constants.INVALID_PAGE_ID);
+                return null;
+            });
+            mutatePage(leftChildId, scratch -> {
+                LeafPage.open(scratch, keyType).setNextPageId(rightChildId);
+                return null;
+            });
+            mutatePage(leftLeafId, scratch -> {
+                InternalPage newRoot = InternalPage.init(scratch, keyType, Constants.INVALID_PAGE_ID, leftChildId);
+                if (!newRoot.insertEntry(new InternalPage.InternalEntry(rightEntries.getFirst(), rightChildId))) {
+                    throw new IllegalStateException("Fresh internal root rejected single separator");
+                }
+                return null;
+            });
+            return;
         }
 
-        Page leftPage = bpm.fetchPage(leftLeafId);
-        try {
-            leftPage.lockWrite();
-            try {
-                LeafPage leftLeaf = LeafPage.open(leftPage, keyType);
-                leftLeaf.rewrite(leftEntries, parentId, leftPrevId, rightLeafId);
-            } finally {
-                leftPage.unlockWrite();
-            }
-        } finally {
-            bpm.unpinPage(leftLeafId, false);
-        }
+        int rightLeafId = allocNewPage(scratch -> {
+            LeafPage.init(scratch, keyType, parentId)
+                    .rewrite(rightEntries, parentId, leftLeafId, oldNextId);
+            return null;
+        });
+
+        rewriteLeaf(leftLeafId, leftEntries, parentId, leftPrevId, rightLeafId);
 
         if (oldNextId != Constants.INVALID_PAGE_ID) {
-            Page oldNextPage = bpm.fetchPage(oldNextId);
-            try {
-                oldNextPage.lockWrite();
-                try {
-                    LeafPage.open(oldNextPage, keyType).setPrevPageId(rightLeafId);
-                } finally {
-                    oldNextPage.unlockWrite();
-                }
-            } finally {
-                bpm.unpinPage(oldNextId, false);
-            }
+            mutatePage(oldNextId, scratch -> {
+                LeafPage.open(scratch, keyType).setPrevPageId(rightLeafId);
+                return null;
+            });
         }
 
         insertIntoParent(parentId, leftLeafId, rightEntries.getFirst(), rightLeafId);
@@ -733,68 +998,25 @@ public final class BPlusTree {
             IndexEntry separator,
             int rightChildId
     ) throws IOException {
-        if (parentId == Constants.INVALID_PAGE_ID) {
-            Page rootPage = bpm.newPage();
-            int newRootId = rootPage.getPageId();
-            boolean claimed = false;
-            try {
-                pageOwnership.claimPage(newRootId);
-                claimed = true;
-                livePages.add(newRootId);
-                rootPage.lockWrite();
-                try {
-                    InternalPage newRoot = InternalPage.init(rootPage, keyType, Constants.INVALID_PAGE_ID, leftChildId);
-                    if (!newRoot.insertEntry(new InternalPage.InternalEntry(separator, rightChildId))) {
-                        throw new IllegalStateException("Fresh internal root rejected single separator");
-                    }
-                } finally {
-                    rootPage.unlockWrite();
-                }
-            } catch (RuntimeException | Error ex) {
-                if (claimed) {
-                    livePages.remove(newRootId);
-                    pageOwnership.releasePage(newRootId);
-                }
-                throw ex;
-            } finally {
-                bpm.unpinPage(newRootId, false);
-            }
-
-            setParentPageId(leftChildId, newRootId);
-            setParentPageId(rightChildId, newRootId);
-            this.rootPageId = newRootId;
-            rootChangeListener.onRootChanged(newRootId);
-            return;
-        }
-
         InternalPage.InternalEntry newInternalEntry = new InternalPage.InternalEntry(separator, rightChildId);
-        boolean inserted;
-        int leftmost = -1;
-        List<InternalPage.InternalEntry> existing = null;
-        int grandParentId = Constants.INVALID_PAGE_ID;
-
-        Page parentPage = bpm.fetchPage(parentId);
-        try {
-            parentPage.lockWrite();
-            try {
-                InternalPage parent = InternalPage.open(parentPage, keyType);
-                inserted = parent.insertEntry(newInternalEntry);
-                if (!inserted) {
-                    leftmost = parent.getLeftmostChildPageId();
-                    existing = parent.getAllEntries();
-                    grandParentId = parent.getParentPageId();
-                }
-            } finally {
-                parentPage.unlockWrite();
+        InternalInsertAttempt attempt = mutatePage(parentId, scratch -> {
+            InternalPage parent = InternalPage.open(scratch, keyType);
+            if (parent.insertEntry(newInternalEntry)) {
+                return new InternalInsertAttempt(true, -1, null, Constants.INVALID_PAGE_ID);
             }
-        } finally {
-            bpm.unpinPage(parentId, false);
-        }
+            return new InternalInsertAttempt(
+                    false,
+                    parent.getLeftmostChildPageId(),
+                    parent.getAllEntries(),
+                    parent.getParentPageId()
+            );
+        });
 
-        if (inserted) {
+        if (attempt.inserted()) {
             return;
         }
 
+        List<InternalPage.InternalEntry> existing = attempt.existingEntries();
         List<InternalPage.InternalEntry> combined = new ArrayList<>(existing.size() + 1);
         int insertPos = 0;
         while (insertPos < existing.size() && existing.get(insertPos).separator().compareTo(separator) < 0) {
@@ -804,7 +1026,7 @@ public final class BPlusTree {
         combined.add(newInternalEntry);
         combined.addAll(existing.subList(insertPos, existing.size()));
 
-        splitInternalEntries(parentId, grandParentId, leftmost, combined);
+        splitInternalEntries(parentId, attempt.grandParentId(), attempt.leftmostChild(), combined);
     }
 
     private void splitInternalEntries(
@@ -820,42 +1042,46 @@ public final class BPlusTree {
         int rightLeftmostChild = middle.rightChildPageId();
         List<InternalPage.InternalEntry> rightEntries = new ArrayList<>(combined.subList(splitIdx + 1, combined.size()));
 
-        Page rightPage = bpm.newPage();
-        int rightInternalId = rightPage.getPageId();
-        boolean claimed = false;
-        try {
-            pageOwnership.claimPage(rightInternalId);
-            claimed = true;
-            livePages.add(rightInternalId);
-            rightPage.lockWrite();
-            try {
-                InternalPage rightNode = InternalPage.init(rightPage, keyType, grandParentId, rightLeftmostChild);
-                rightNode.rewrite(rightLeftmostChild, rightEntries, grandParentId);
-            } finally {
-                rightPage.unlockWrite();
+        if (grandParentId == Constants.INVALID_PAGE_ID) {
+            // Static logical root: keep rootPageId fixed and push two child internal pages beneath it.
+            int leftChildInternalId = allocNewPage(scratch -> {
+                InternalPage.init(scratch, keyType, leftInternalId, leftmostChild)
+                        .rewrite(leftmostChild, leftEntries, leftInternalId);
+                return null;
+            });
+            int rightChildInternalId = allocNewPage(scratch -> {
+                InternalPage.init(scratch, keyType, leftInternalId, rightLeftmostChild)
+                        .rewrite(rightLeftmostChild, rightEntries, leftInternalId);
+                return null;
+            });
+
+            setParentPageId(leftmostChild, leftChildInternalId);
+            for (InternalPage.InternalEntry moved : leftEntries) {
+                setParentPageId(moved.rightChildPageId(), leftChildInternalId);
             }
-        } catch (RuntimeException | Error ex) {
-            if (claimed) {
-                livePages.remove(rightInternalId);
-                pageOwnership.releasePage(rightInternalId);
+            setParentPageId(rightLeftmostChild, rightChildInternalId);
+            for (InternalPage.InternalEntry moved : rightEntries) {
+                setParentPageId(moved.rightChildPageId(), rightChildInternalId);
             }
-            throw ex;
-        } finally {
-            bpm.unpinPage(rightInternalId, false);
+
+            mutatePage(leftInternalId, scratch -> {
+                InternalPage newRoot = InternalPage.init(
+                        scratch, keyType, Constants.INVALID_PAGE_ID, leftChildInternalId);
+                if (!newRoot.insertEntry(new InternalPage.InternalEntry(promotedSeparator, rightChildInternalId))) {
+                    throw new IllegalStateException("Fresh internal root rejected single separator");
+                }
+                return null;
+            });
+            return;
         }
 
-        Page leftPage = bpm.fetchPage(leftInternalId);
-        try {
-            leftPage.lockWrite();
-            try {
-                InternalPage leftNode = InternalPage.open(leftPage, keyType);
-                leftNode.rewrite(leftmostChild, leftEntries, grandParentId);
-            } finally {
-                leftPage.unlockWrite();
-            }
-        } finally {
-            bpm.unpinPage(leftInternalId, false);
-        }
+        int rightInternalId = allocNewPage(scratch -> {
+            InternalPage.init(scratch, keyType, grandParentId, rightLeftmostChild)
+                    .rewrite(rightLeftmostChild, rightEntries, grandParentId);
+            return null;
+        });
+
+        rewriteInternal(leftInternalId, leftmostChild, leftEntries, grandParentId);
 
         // Update parentPageId for every child moved to the new right internal node.
         setParentPageId(rightLeftmostChild, rightInternalId);
@@ -1060,58 +1286,58 @@ public final class BPlusTree {
     ) throws IOException {
         rewriteLeaf(keepId, mergedEntries, parentId, keepPrevId, dropNextId);
         if (dropNextId != Constants.INVALID_PAGE_ID) {
-            Page nextPage = bpm.fetchPage(dropNextId);
-            try {
-                nextPage.lockWrite();
-                try {
-                    LeafPage.open(nextPage, keyType).setPrevPageId(keepId);
-                } finally {
-                    nextPage.unlockWrite();
-                }
-            } finally {
-                bpm.unpinPage(dropNextId, false);
-            }
+            mutatePage(dropNextId, scratch -> {
+                LeafPage.open(scratch, keyType).setPrevPageId(keepId);
+                return null;
+            });
         }
         retirePage(dropId);
         removeInternalSeparatorAndRebalance(parentId, sepIdxToDelete);
-        if (propagateMinChange && !mergedEntries.isEmpty()) {
+        if (propagateMinChange && !mergedEntries.isEmpty() && livePages.contains(keepId)) {
             propagateSubtreeMinimumChange(keepId);
         }
     }
 
     private void removeInternalSeparatorAndRebalance(int nodeId, int sepIdx) throws IOException {
-        int parentId;
-        int entryCount;
-        int usedBytes;
+        InternalDeleteOutcome outcome = mutatePage(nodeId, scratch -> {
+            InternalPage internal = InternalPage.open(scratch, keyType);
+            internal.deleteEntryAt(sepIdx);
+            int parentId = internal.getParentPageId();
+            int entryCount = internal.getEntryCount();
+            int usedBytes = internal.compactAndGetUsedBytes();
+            return new InternalDeleteOutcome(parentId, entryCount, usedBytes);
+        });
 
-        Page page = bpm.fetchPage(nodeId);
-        try {
-            page.lockWrite();
-            try {
-                InternalPage internal = InternalPage.open(page, keyType);
-                internal.deleteEntryAt(sepIdx);
-                parentId = internal.getParentPageId();
-                entryCount = internal.getEntryCount();
-                usedBytes = internal.compactAndGetUsedBytes();
-            } finally {
-                page.unlockWrite();
-            }
-        } finally {
-            bpm.unpinPage(nodeId, false);
-        }
-
-        if (parentId == Constants.INVALID_PAGE_ID) {
-            if (entryCount == 0) {
-                int newRootId = readInternalLeftmost(nodeId);
-                setParentPageId(newRootId, Constants.INVALID_PAGE_ID);
-                retirePage(nodeId);
-                this.rootPageId = newRootId;
-                rootChangeListener.onRootChanged(newRootId);
+        if (outcome.parentId() == Constants.INVALID_PAGE_ID) {
+            if (outcome.entryCount() == 0) {
+                int soleChildId = readInternalLeftmost(nodeId);
+                byte childType = readPageType(soleChildId);
+                if (childType == BPlusTreePage.PAGE_TYPE_LEAF) {
+                    LeafSnapshot leafSnap = readLeafSnapshot(soleChildId);
+                    mutatePage(nodeId, scratch -> {
+                        LeafPage.init(scratch, keyType, Constants.INVALID_PAGE_ID)
+                                .rewrite(leafSnap.entries(), Constants.INVALID_PAGE_ID,
+                                        Constants.INVALID_PAGE_ID, Constants.INVALID_PAGE_ID);
+                        return null;
+                    });
+                } else {
+                    InternalSnapshot internalSnap = readInternalSnapshot(soleChildId);
+                    setParentPageId(internalSnap.leftmostChild(), nodeId);
+                    for (InternalPage.InternalEntry childEntry : internalSnap.entries()) {
+                        setParentPageId(childEntry.rightChildPageId(), nodeId);
+                    }
+                    mutatePage(nodeId, scratch -> {
+                        InternalPage.init(scratch, keyType, Constants.INVALID_PAGE_ID, internalSnap.leftmostChild())
+                                .rewrite(internalSnap.leftmostChild(), internalSnap.entries(), Constants.INVALID_PAGE_ID);
+                        return null;
+                    });
+                }
+                retirePage(soleChildId);
             }
             return;
         }
 
-        if (entryCount == 0 || usedBytes < InternalPage.PREFERRED_MIN_BYTES) {
+        if (outcome.entryCount() == 0 || outcome.usedBytes() < InternalPage.PREFERRED_MIN_BYTES) {
             rebalanceInternal(nodeId);
         }
     }
@@ -1344,33 +1570,24 @@ public final class BPlusTree {
     }
 
     private void replaceSeparator(int internalPageId, int sepIdx, IndexEntry newSeparator) throws IOException {
-        boolean replaced;
-        int leftmost = -1;
-        int grandParentId = Constants.INVALID_PAGE_ID;
-        List<InternalPage.InternalEntry> entries = null;
-
-        Page page = bpm.fetchPage(internalPageId);
-        try {
-            page.lockWrite();
-            try {
-                InternalPage internal = InternalPage.open(page, keyType);
-                replaced = internal.replaceSeparator(sepIdx, newSeparator);
-                if (!replaced) {
-                    leftmost = internal.getLeftmostChildPageId();
-                    grandParentId = internal.getParentPageId();
-                    entries = internal.getAllEntries();
-                }
-            } finally {
-                page.unlockWrite();
+        ReplaceSepOutcome outcome = mutatePage(internalPageId, scratch -> {
+            InternalPage internal = InternalPage.open(scratch, keyType);
+            if (internal.replaceSeparator(sepIdx, newSeparator)) {
+                return new ReplaceSepOutcome(true, -1, Constants.INVALID_PAGE_ID, null);
             }
-        } finally {
-            bpm.unpinPage(internalPageId, false);
-        }
+            return new ReplaceSepOutcome(
+                    false,
+                    internal.getLeftmostChildPageId(),
+                    internal.getParentPageId(),
+                    internal.getAllEntries()
+            );
+        });
 
-        if (!replaced) {
+        if (!outcome.replaced()) {
+            List<InternalPage.InternalEntry> entries = outcome.entries();
             int rightChild = entries.get(sepIdx).rightChildPageId();
             entries.set(sepIdx, new InternalPage.InternalEntry(newSeparator, rightChild));
-            splitInternalEntries(internalPageId, grandParentId, leftmost, entries);
+            splitInternalEntries(internalPageId, outcome.grandParentId(), outcome.leftmost(), entries);
         }
     }
 
@@ -1462,17 +1679,10 @@ public final class BPlusTree {
     }
 
     private void rewriteLeaf(int pageId, List<IndexEntry> entries, int parentId, int prevId, int nextId) throws IOException {
-        Page page = bpm.fetchPage(pageId);
-        try {
-            page.lockWrite();
-            try {
-                LeafPage.open(page, keyType).rewrite(entries, parentId, prevId, nextId);
-            } finally {
-                page.unlockWrite();
-            }
-        } finally {
-            bpm.unpinPage(pageId, false);
-        }
+        mutatePage(pageId, scratch -> {
+            LeafPage.open(scratch, keyType).rewrite(entries, parentId, prevId, nextId);
+            return null;
+        });
     }
 
     private void rewriteInternal(
@@ -1481,35 +1691,53 @@ public final class BPlusTree {
             List<InternalPage.InternalEntry> entries,
             int parentId
     ) throws IOException {
+        mutatePage(pageId, scratch -> {
+            InternalPage.open(scratch, keyType).rewrite(leftmostChild, entries, parentId);
+            return null;
+        });
+    }
+
+    private void setParentPageId(int childPageId, int parentPageId) throws IOException {
+        mutatePage(childPageId, scratch -> {
+            byte type = BPlusTreePage.readPageType(scratch, keyType);
+            if (type == BPlusTreePage.PAGE_TYPE_LEAF) {
+                LeafPage.open(scratch, keyType).setParentPageId(parentPageId);
+            } else {
+                InternalPage.open(scratch, keyType).setParentPageId(parentPageId);
+            }
+            return null;
+        });
+    }
+
+    private byte readPageType(int pageId) throws IOException {
         Page page = bpm.fetchPage(pageId);
         try {
-            page.lockWrite();
+            page.lockRead();
             try {
-                InternalPage.open(page, keyType).rewrite(leftmostChild, entries, parentId);
+                return BPlusTreePage.readPageType(page, keyType);
             } finally {
-                page.unlockWrite();
+                page.unlockRead();
             }
         } finally {
             bpm.unpinPage(pageId, false);
         }
     }
 
-    private void setParentPageId(int childPageId, int parentPageId) throws IOException {
-        Page child = bpm.fetchPage(childPageId);
+    private int readPageMagic(int pageId) throws IOException {
+        return readPageMagic(bpm, pageId);
+    }
+
+    private static int readPageMagic(BufferPoolManager bpm, int pageId) throws IOException {
+        Page page = bpm.fetchPage(pageId);
         try {
-            child.lockWrite();
+            page.lockRead();
             try {
-                byte type = BPlusTreePage.readPageType(child, keyType);
-                if (type == BPlusTreePage.PAGE_TYPE_LEAF) {
-                    LeafPage.open(child, keyType).setParentPageId(parentPageId);
-                } else {
-                    InternalPage.open(child, keyType).setParentPageId(parentPageId);
-                }
+                return page.asByteBuffer().getInt(BPlusTreePage.MAGIC_OFFSET);
             } finally {
-                child.unlockWrite();
+                page.unlockRead();
             }
         } finally {
-            bpm.unpinPage(childPageId, false);
+            bpm.unpinPage(pageId, false);
         }
     }
 
@@ -1623,27 +1851,376 @@ public final class BPlusTree {
     }
 
     private void retirePage(int pageId) {
-        if (!bpm.deletePage(pageId)) {
-            throw new IllegalStateException("Cannot retire pinned B+Tree page " + pageId);
+        if (txRuntime == null) {
+            if (!bpm.deletePage(pageId)) {
+                throw new IllegalStateException("Cannot retire pinned B+Tree page " + pageId);
+            }
+            livePages.remove(pageId);
+            pageOwnership.releasePage(pageId);
+            return;
         }
+        // Keep buffer frame & PageOwnership intact until durable commit so rollback/CLR undo stay safe.
         livePages.remove(pageId);
-        pageOwnership.releasePage(pageId);
+        long walLsn = txRuntime.manager().requireActiveTransaction().getLastLSN();
+        ownershipJournal.add(new OwnershipEvent(EventKind.RETIRE, pageId, walLsn));
     }
 
     /**
-     * Releases all page claims and deletes buffer pool frames for an aborted index creation.
+     * Releases all page claims and (in legacy mode) deletes buffer pool frames for an aborted index creation.
      */
     void abortAndReleasePages() {
         treeLock.writeLock().lock();
         try {
-            for (int pageId : new ArrayList<>(livePages)) {
-                bpm.deletePage(pageId);
-                pageOwnership.releasePage(pageId);
+            if (txRuntime == null) {
+                for (int pageId : new ArrayList<>(livePages)) {
+                    bpm.deletePage(pageId);
+                    pageOwnership.releasePage(pageId);
+                }
+            } else {
+                for (int pageId : new ArrayList<>(livePages)) {
+                    pageOwnership.releasePage(pageId);
+                }
+                for (OwnershipEvent ev : ownershipJournal) {
+                    pageOwnership.releasePage(ev.pageId());
+                }
+                ownershipJournal.clear();
+                activeTxnId = -1L;
             }
             livePages.clear();
             this.unusable = true;
         } finally {
             treeLock.writeLock().unlock();
+        }
+    }
+
+    void reconcileAfterCommit(Transaction tx) {
+        Objects.requireNonNull(tx, "tx must not be null");
+        treeLock.writeLock().lock();
+        try {
+            if (activeTxnId != tx.getId().value()) {
+                return;
+            }
+            if (closed || unusable) {
+                this.unusable = true;
+                throw new IllegalStateException("Cannot commit-reconcile closed or unusable BPlusTree");
+            }
+            for (OwnershipEvent ev : ownershipJournal) {
+                if (ev.kind() == EventKind.RETIRE && !livePages.contains(ev.pageId())) {
+                    pageOwnership.releasePage(ev.pageId());
+                }
+            }
+            ownershipJournal.clear();
+            activeTxnId = -1L;
+        } catch (RuntimeException | Error ex) {
+            this.unusable = true;
+            throw ex;
+        } finally {
+            treeLock.writeLock().unlock();
+        }
+    }
+
+    void reconcileAfterRollback(Transaction tx, boolean fullRollback) throws IOException {
+        reconcileAfterRollback(tx, fullRollback, tx.getBeginLSN());
+    }
+
+    void reconcileAfterRollback(Transaction tx, boolean fullRollback, long targetLSN) throws IOException {
+        Objects.requireNonNull(tx, "tx must not be null");
+        treeLock.writeLock().lock();
+        try {
+            if (activeTxnId != tx.getId().value()) {
+                return;
+            }
+            if (closed || unusable) {
+                this.unusable = true;
+                throw new IllegalStateException("Cannot rollback-reconcile closed or unusable BPlusTree");
+            }
+
+            // 1. Distinguish rolled-back tree creation from rollback of an existing tree.
+            boolean poppedRootCreate = !ownershipJournal.isEmpty()
+                    && ownershipJournal.getFirst().kind() == EventKind.ALLOCATE
+                    && ownershipJournal.getFirst().pageId() == rootPageId
+                    && ownershipJournal.getFirst().walLSN() > targetLSN;
+            if (poppedRootCreate) {
+                if (readPageMagic(rootPageId) != 0) {
+                    throw new IllegalStateException(
+                            "Rolled-back B+Tree root page " + rootPageId + " is still initialized on disk"
+                    );
+                }
+                for (OwnershipEvent ev : ownershipJournal) {
+                    if (ev.kind() == EventKind.ALLOCATE) {
+                        pageOwnership.releasePage(ev.pageId());
+                    }
+                }
+                ownershipJournal.clear();
+                livePages.clear();
+                this.unusable = true;
+                this.activeTxnId = -1L;
+                return;
+            }
+
+            // 2. Validate & traverse restored tree BEFORE releasing any PageOwnership claims.
+            Set<Integer> restoredReachable = new HashSet<>();
+            List<Integer> leafOrder = new ArrayList<>();
+            validateSubtree(rootPageId, Constants.INVALID_PAGE_ID, null, null, restoredReachable, leafOrder);
+            for (int i = 0; i < leafOrder.size(); i++) {
+                int leafId = leafOrder.get(i);
+                int expectedPrev = i == 0 ? Constants.INVALID_PAGE_ID : leafOrder.get(i - 1);
+                int expectedNext = i == leafOrder.size() - 1 ? Constants.INVALID_PAGE_ID : leafOrder.get(i + 1);
+                Page page = bpm.fetchPage(leafId);
+                try {
+                    page.lockRead();
+                    try {
+                        LeafPage leaf = LeafPage.open(page, keyType);
+                        if (leaf.getPrevPageId() != expectedPrev || leaf.getNextPageId() != expectedNext) {
+                            throw new IllegalStateException(
+                                    "Corrupted LeafPage sibling links during rollback on page " + leafId
+                            );
+                        }
+                    } finally {
+                        page.unlockRead();
+                    }
+                } finally {
+                    bpm.unpinPage(leafId, false);
+                }
+            }
+            for (int pageId : restoredReachable) {
+                if (!pageOwnership.ownsPage(pageId)) {
+                    throw new IllegalStateException(
+                            "Restored reachable B+Tree page " + pageId + " is not claimed in PageOwnership"
+                    );
+                }
+            }
+
+            // 2. Verify no ALLOCATE event being popped remains reachable from restored root.
+            int firstToPop = ownershipJournal.size();
+            while (firstToPop > 0 && ownershipJournal.get(firstToPop - 1).walLSN() > targetLSN) {
+                OwnershipEvent ev = ownershipJournal.get(firstToPop - 1);
+                if (ev.kind() == EventKind.ALLOCATE && restoredReachable.contains(ev.pageId())) {
+                    throw new IllegalStateException(
+                            "Rolled-back allocated page " + ev.pageId()
+                                    + " is still reachable from restored root " + rootPageId
+                    );
+                }
+                firstToPop--;
+            }
+
+            // 3. Apply validated ownership releases for popped ALLOCATEs and truncate journal suffix.
+            for (int i = ownershipJournal.size() - 1; i >= firstToPop; i--) {
+                OwnershipEvent ev = ownershipJournal.remove(i);
+                if (ev.kind() == EventKind.ALLOCATE) {
+                    pageOwnership.releasePage(ev.pageId());
+                }
+            }
+
+            // 4. Sync livePages and clear activeTxnId ONLY on fullRollback == true.
+            livePages.clear();
+            livePages.addAll(restoredReachable);
+            if (fullRollback) {
+                ownershipJournal.clear();
+                activeTxnId = -1L;
+            }
+        } catch (IOException | RuntimeException | Error ex) {
+            this.unusable = true;
+            throw ex;
+        } finally {
+            treeLock.writeLock().unlock();
+        }
+    }
+
+    int getOwnershipJournalSize() {
+        treeLock.readLock().lock();
+        try {
+            return ownershipJournal.size();
+        } finally {
+            treeLock.readLock().unlock();
+        }
+    }
+
+    long getActiveTxnId() {
+        treeLock.readLock().lock();
+        try {
+            return activeTxnId;
+        } finally {
+            treeLock.readLock().unlock();
+        }
+    }
+
+    private <R> R mutatePage(int pageId, PageEdit<R> edit) throws IOException {
+        if (txRuntime == null) {
+            Page page = bpm.fetchPage(pageId);
+            try {
+                page.lockWrite();
+                try {
+                    return edit.apply(page);
+                } finally {
+                    page.unlockWrite();
+                }
+            } finally {
+                bpm.unpinPage(pageId, false);
+            }
+        }
+        Transaction tx = txRuntime.manager().requireActiveTransaction();
+        return txRuntime.mutator().mutate(tx, lockResource, pageId, edit).value();
+    }
+
+    private int allocNewPage(PageEdit<Void> initialEdit) throws IOException {
+        if (txRuntime == null) {
+            Page page = bpm.newPage();
+            int newPageId = page.getPageId();
+            boolean claimed = false;
+            try {
+                pageOwnership.claimPage(newPageId);
+                claimed = true;
+                livePages.add(newPageId);
+                page.lockWrite();
+                try {
+                    initialEdit.apply(page);
+                } finally {
+                    page.unlockWrite();
+                }
+                return newPageId;
+            } catch (RuntimeException | Error ex) {
+                if (claimed) {
+                    livePages.remove(newPageId);
+                    pageOwnership.releasePage(newPageId);
+                }
+                throw ex;
+            } finally {
+                bpm.unpinPage(newPageId, false);
+            }
+        }
+
+        Transaction tx = txRuntime.manager().requireActiveTransaction();
+        AllocationResult<Void> alloc = txRuntime.mutator().allocate(tx, lockResource, initialEdit);
+        int newPageId = alloc.pageId();
+        pageOwnership.claimPage(newPageId);
+        livePages.add(newPageId);
+        ownershipJournal.add(new OwnershipEvent(EventKind.ALLOCATE, newPageId, alloc.allocLSN()));
+        return newPageId;
+    }
+
+    @FunctionalInterface
+    private interface TreeTxWork<R> {
+        R run() throws IOException;
+    }
+
+    private <R> R runInExclusiveTx(TreeTxWork<R> work) throws IOException {
+        return runInTx(LockMode.EXCLUSIVE, work);
+    }
+
+    private <R> R runInTx(LockMode mode, TreeTxWork<R> work) throws IOException {
+        TransactionManager txManager = txRuntime.manager();
+        Transaction existing = txManager.currentTransaction().orElse(null);
+        boolean ownedTx = existing == null;
+        Transaction tx = ownedTx ? txManager.begin(false) : txManager.requireActiveTransaction();
+        long savepoint = tx.getLastLSN();
+        try {
+            LockMode held = txManager.getLockManager().getHeldMode(tx.getId(), lockResource).orElse(null);
+            if (mode == LockMode.EXCLUSIVE) {
+                if (held != LockMode.EXCLUSIVE) {
+                    txManager.acquireExclusiveLock(tx, lockResource);
+                }
+            } else if (held == null) {
+                txManager.acquireSharedLock(tx, lockResource);
+            }
+            R result;
+            var latch = mode == LockMode.EXCLUSIVE ? treeLock.writeLock() : treeLock.readLock();
+            latch.lock();
+            try {
+                ensureOperational();
+                if (mode == LockMode.EXCLUSIVE) {
+                    if (activeTxnId != -1L && activeTxnId != tx.getId().value()) {
+                        throw new IllegalStateException(
+                                "BPlusTree already has active transaction " + activeTxnId
+                        );
+                    }
+                    this.activeTxnId = tx.getId().value();
+                }
+                result = work.run();
+            } finally {
+                latch.unlock();
+            }
+            if (ownedTx) {
+                txManager.commit(tx);
+            }
+            return result;
+        } catch (IOException | RuntimeException | Error ex) {
+            handleTxFailure(txManager, tx, ownedTx, savepoint, ex);
+            if (!ownedTx && txManager.isFailStop()) {
+                markUnusable();
+            }
+            throw ex;
+        }
+    }
+
+    private static void handleTxFailure(
+            TransactionManager txManager,
+            Transaction tx,
+            boolean ownedTx,
+            long savepoint,
+            Throwable primary
+    ) {
+        if (ownedTx) {
+            if (tx.getState() == TransactionState.ACTIVE && !txManager.isFailStop()) {
+                try {
+                    txManager.rollback(tx);
+                } catch (Throwable rollbackEx) {
+                    primary.addSuppressed(rollbackEx);
+                }
+            }
+        } else if (tx.getState() == TransactionState.ACTIVE
+                && !txManager.isFailStop()
+                && !txManager.isDeferredStatementRollback()
+                && tx.getLastLSN() > savepoint) {
+            try {
+                txManager.rollbackTo(tx, savepoint);
+            } catch (Throwable rollbackEx) {
+                primary.addSuppressed(rollbackEx);
+            }
+        }
+    }
+
+    private void unregisterCallbacks() {
+        if (txRuntime == null) {
+            return;
+        }
+        TransactionManager mgr = txRuntime.manager();
+        mgr.removeRollbackReconciler(registeredRollbackReconciler);
+        mgr.removeCommitReconciler(registeredCommitReconciler);
+    }
+
+    private void closeSilentlyOnAbort(Throwable primary) {
+        try {
+            close();
+        } catch (RuntimeException | Error cleanupEx) {
+            primary.addSuppressed(cleanupEx);
+        }
+    }
+
+    private static void validateTxConfig(
+            BufferPoolManager bpm,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy
+    ) {
+        Objects.requireNonNull(txPolicy, "txPolicy must not be null");
+        if (txRuntime == null) {
+            if (txPolicy != DirectTxPolicy.NONE || lockResource != null) {
+                throw new IllegalArgumentException("lockResource/AUTO_COMMIT requires a non-null TxRuntime");
+            }
+            if (bpm.isWalEnforced()) {
+                throw new IllegalStateException("WAL-enforced BPlusTree requires TxRuntime");
+            }
+            return;
+        }
+        if (txPolicy != DirectTxPolicy.AUTO_COMMIT) {
+            throw new IllegalArgumentException("Transactional BPlusTree requires DirectTxPolicy.AUTO_COMMIT");
+        }
+        if (lockResource == null) {
+            throw new IllegalArgumentException("Transactional BPlusTree requires a non-null LockResource");
+        }
+        if (!bpm.isWalEnforced() || bpm.getWalController() != txRuntime.manager().getLogManager()) {
+            throw new IllegalStateException("BPlusTree TxRuntime and BufferPoolManager must share one WAL");
         }
     }
 
@@ -1653,10 +2230,50 @@ public final class BPlusTree {
         }
     }
 
-    private void ensureUsable() {
-        if (unusable) {
+    private void ensureOperational() {
+        if (closed) {
+            throw new IllegalStateException("BPlusTree is closed");
+        }
+        if (unusable || (txRuntime != null && txRuntime.manager().isFailStop())) {
             throw new IllegalStateException("BPlusTree is in an unusable fail-stop state");
         }
+    }
+
+    private record LeafInsertAttempt(
+            boolean inserted,
+            List<IndexEntry> existingEntries,
+            int parentId,
+            int prevId,
+            int nextId
+    ) {
+    }
+
+    private record LeafDeleteAttempt(
+            boolean deleted,
+            boolean firstEntryChanged,
+            int parentId,
+            int entryCountAfter,
+            int usedBytesAfter
+    ) {
+    }
+
+    private record InternalInsertAttempt(
+            boolean inserted,
+            int leftmostChild,
+            List<InternalPage.InternalEntry> existingEntries,
+            int grandParentId
+    ) {
+    }
+
+    private record InternalDeleteOutcome(int parentId, int entryCount, int usedBytes) {
+    }
+
+    private record ReplaceSepOutcome(
+            boolean replaced,
+            int leftmost,
+            int grandParentId,
+            List<InternalPage.InternalEntry> entries
+    ) {
     }
 
     private record LeafSnapshot(

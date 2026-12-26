@@ -86,7 +86,7 @@ public final class Catalog {
     private int tableCount;
     private IndexHeaderState indexHeaderState;
     private TableHeap pendingCreatedTableHeap;
-    private boolean unusable;
+    private volatile boolean unusable;
 
     private Catalog(
             BufferPoolManager bpm,
@@ -322,7 +322,7 @@ public final class Catalog {
                 ? TableHeap.open(bpm, CATALOG_SCHEMA, catalogHeapFirstPageId, registry)
                 : TableHeap.open(bpm, CATALOG_SCHEMA, catalogHeapFirstPageId, registry,
                         txRuntime, LockResource.CATALOG, txPolicy, false);
-        List<TableRecord> records = catalogHeap.scanAll();
+        List<TableRecord> records = catalogHeap.scanAllDirect();
 
         Catalog catalog = new Catalog(
                 bpm,
@@ -632,12 +632,7 @@ public final class Catalog {
     }
 
     public boolean isUnusable() {
-        catalogLock.lock();
-        try {
-            return unusable || (txRuntime != null && txRuntime.manager().isFailStop());
-        } finally {
-            catalogLock.unlock();
-        }
+        return unusable || (txRuntime != null && txRuntime.manager().isFailStop());
     }
 
     /**
@@ -662,6 +657,14 @@ public final class Catalog {
 
     public DiskManager getDiskManager() {
         return diskManager;
+    }
+
+    public TxRuntime getTxRuntime() {
+        return txRuntime;
+    }
+
+    public DirectTxPolicy getTxPolicy() {
+        return txPolicy;
     }
 
     public IndexHeaderState getIndexHeaderState() {
@@ -874,7 +877,10 @@ public final class Catalog {
                     primary.addSuppressed(rollbackEx);
                 }
             }
-        } else if (tx.getState() == TransactionState.ACTIVE && !txManager.isFailStop() && tx.getLastLSN() > savepoint) {
+        } else if (tx.getState() == TransactionState.ACTIVE
+                && !txManager.isFailStop()
+                && !txManager.isDeferredStatementRollback()
+                && tx.getLastLSN() > savepoint) {
             try {
                 txManager.rollbackTo(tx, savepoint);
             } catch (Throwable rollbackEx) {

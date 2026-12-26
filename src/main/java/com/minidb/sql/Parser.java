@@ -68,8 +68,35 @@ public final class Parser {
             case SELECT -> parseSelect();
             case UPDATE -> parseUpdate();
             case DELETE -> parseDelete();
-            default -> throw error("Expected SQL statement (CREATE, INSERT, SELECT, UPDATE, DELETE)", t);
+            case BEGIN -> {
+                advance();
+                yield new Statement.BeginStmt();
+            }
+            case COMMIT -> {
+                advance();
+                yield new Statement.CommitStmt();
+            }
+            case ROLLBACK -> parseRollback();
+            case SAVEPOINT -> {
+                advance();
+                yield new Statement.SavepointStmt(expectIdentifier("Expected savepoint name"));
+            }
+            case RELEASE -> {
+                advance();
+                expect(TokenType.SAVEPOINT, "Expected SAVEPOINT after RELEASE");
+                yield new Statement.ReleaseSavepointStmt(expectIdentifier("Expected savepoint name"));
+            }
+            default -> throw error("Expected SQL statement", t);
         };
+    }
+
+    private Statement parseRollback() {
+        expect(TokenType.ROLLBACK, "Expected ROLLBACK");
+        if (match(TokenType.TO)) {
+            expect(TokenType.SAVEPOINT, "Expected SAVEPOINT after ROLLBACK TO");
+            return new Statement.RollbackToSavepointStmt(expectIdentifier("Expected savepoint name"));
+        }
+        return new Statement.RollbackStmt();
     }
 
     private Statement parseCreate() {

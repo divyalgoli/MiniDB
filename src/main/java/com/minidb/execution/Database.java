@@ -9,6 +9,12 @@ import com.minidb.sql.Parser;
 import com.minidb.sql.Statement;
 import com.minidb.storage.BufferPoolManager;
 import com.minidb.storage.DiskManager;
+import com.minidb.tx.LockManager;
+import com.minidb.tx.LogManager;
+import com.minidb.tx.RecoveryManager;
+import com.minidb.tx.RecoveryResult;
+import com.minidb.tx.TransactionManager;
+import com.minidb.tx.TxRuntime;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -27,16 +33,20 @@ public final class Database implements AutoCloseable {
     public static final int DEFAULT_BUFFER_POOL_SIZE = 64;
 
     private final DiskManager diskManager;
+    private final LogManager logManager;
     private final BufferPoolManager bufferPoolManager;
+    private final TxRuntime txRuntime;
     private final Catalog catalog;
     private final IndexManager indexManager;
+    private final RecoveryResult recoveryResult;
     private final Planner planner;
     private final ExecutionEngine executionEngine;
 
     private boolean closed = false;
 
     Database(DiskManager diskManager, BufferPoolManager bufferPoolManager, Catalog catalog) {
-        this(diskManager, bufferPoolManager, catalog, openIndexManagerUnchecked(catalog));
+        this(diskManager, null, bufferPoolManager, catalog.getTxRuntime(), catalog,
+                openIndexManagerUnchecked(catalog), null);
     }
 
     Database(
@@ -45,10 +55,25 @@ public final class Database implements AutoCloseable {
             Catalog catalog,
             IndexManager indexManager
     ) {
+        this(diskManager, null, bufferPoolManager, catalog.getTxRuntime(), catalog, indexManager, null);
+    }
+
+    Database(
+            DiskManager diskManager,
+            LogManager logManager,
+            BufferPoolManager bufferPoolManager,
+            TxRuntime txRuntime,
+            Catalog catalog,
+            IndexManager indexManager,
+            RecoveryResult recoveryResult
+    ) {
         this.diskManager = Objects.requireNonNull(diskManager, "diskManager must not be null");
+        this.logManager = logManager;
         this.bufferPoolManager = Objects.requireNonNull(bufferPoolManager, "bufferPoolManager must not be null");
+        this.txRuntime = txRuntime;
         this.catalog = Objects.requireNonNull(catalog, "catalog must not be null");
         this.indexManager = Objects.requireNonNull(indexManager, "indexManager must not be null");
+        this.recoveryResult = recoveryResult;
         this.planner = new Planner();
         this.executionEngine = new ExecutionEngine(catalog, indexManager);
     }
@@ -68,23 +93,47 @@ public final class Database implements AutoCloseable {
     public static Database open(Path dbPath, int bufferPoolSize) throws IOException {
         Objects.requireNonNull(dbPath, "dbPath must not be null");
         DiskManager dm = new DiskManager(dbPath);
+        LogManager lm = null;
         BufferPoolManager bpm = null;
+        IndexManager idxMgr = null;
         try {
-            bpm = new BufferPoolManager(bufferPoolSize, dm);
-            Catalog catalog = Catalog.open(bpm, dm);
-            IndexManager idxMgr = IndexManager.open(catalog);
-            return new Database(dm, bpm, catalog, idxMgr);
+            lm = LogManager.open(LogManager.walPathForDatabase(dbPath));
+            bpm = new BufferPoolManager(bufferPoolSize, dm, lm);
+            RecoveryResult recovery = RecoveryManager.recover(dm, bpm, lm);
+            TxRuntime txRuntime = TxRuntime.create(lm, new LockManager(), bpm, recovery.nextTxnId());
+            Catalog catalog = Catalog.open(bpm, dm, txRuntime);
+            idxMgr = IndexManager.open(catalog);
+            return new Database(dm, lm, bpm, txRuntime, catalog, idxMgr, recovery);
         } catch (IOException | RuntimeException | Error ex) {
+            if (idxMgr != null) {
+                try {
+                    idxMgr.close();
+                } catch (RuntimeException | Error closeEx) {
+                    ex.addSuppressed(closeEx);
+                }
+            }
             if (bpm != null) {
                 try {
                     bpm.close();
-                } catch (IOException | RuntimeException closeEx) {
+                } catch (IOException | RuntimeException | Error closeEx) {
+                    ex.addSuppressed(closeEx);
+                    try {
+                        bpm.closeDiscardingDirtyOnFailStop();
+                    } catch (RuntimeException | Error discardEx) {
+                        ex.addSuppressed(discardEx);
+                    }
+                }
+            }
+            if (lm != null) {
+                try {
+                    lm.close();
+                } catch (IOException | RuntimeException | Error closeEx) {
                     ex.addSuppressed(closeEx);
                 }
             }
             try {
                 dm.close();
-            } catch (IOException | RuntimeException closeEx) {
+            } catch (IOException | RuntimeException | Error closeEx) {
                 ex.addSuppressed(closeEx);
             }
             throw ex;
@@ -125,6 +174,16 @@ public final class Database implements AutoCloseable {
         return indexManager;
     }
 
+    public TransactionManager getTransactionManager() {
+        ensureOpen();
+        return txRuntime == null ? null : txRuntime.manager();
+    }
+
+    public RecoveryResult getRecoveryResult() {
+        ensureOpen();
+        return recoveryResult;
+    }
+
     public List<TableInfo> listTables() {
         ensureOpen();
         return catalog.listTables();
@@ -140,17 +199,81 @@ public final class Database implements AutoCloseable {
     }
 
     /**
-     * Flushes and closes {@link BufferPoolManager} first, closing {@link DiskManager} only after
-     * buffer pool closure succeeds so callers can retry on failure. Idempotent once closed.
+     * Enforces transaction shutdown gating (refusing normal closure with active transactions),
+     * flushes and closes {@link BufferPoolManager}, closes {@link IndexManager}, closes
+     * {@link LogManager}, and closes {@link DiskManager} last. Preserves retryability on transient
+     * flush failures and discards dirty frames during fail-stop teardown. Idempotent once closed.
      */
     @Override
     public void close() throws IOException {
         if (closed) {
             return;
         }
-        bufferPoolManager.close();
-        diskManager.close();
+        boolean failStop = txRuntime != null && txRuntime.manager().beginShutdown();
+        if (failStop) {
+            closeOnFailStop();
+            return;
+        }
+
+        try {
+            bufferPoolManager.close();
+            indexManager.close();
+            if (logManager != null) {
+                logManager.close();
+            }
+            diskManager.close();
+            closed = true;
+        } catch (IOException | RuntimeException | Error ex) {
+            if (txRuntime != null) {
+                txRuntime.manager().cancelShutdown();
+            }
+            throw ex;
+        }
+    }
+
+    private void closeOnFailStop() throws IOException {
+        txRuntime.manager().enterFailStopShutdown();
+        Throwable primary = null;
+        try {
+            indexManager.close();
+        } catch (RuntimeException | Error ex) {
+            primary = ex;
+        }
+        try {
+            bufferPoolManager.closeDiscardingDirtyOnFailStop();
+        } catch (RuntimeException | Error ex) {
+            primary = recordTeardownError(primary, ex);
+        }
+        if (logManager != null) {
+            try {
+                logManager.close();
+            } catch (IOException | RuntimeException | Error ex) {
+                primary = recordTeardownError(primary, ex);
+            }
+        }
+        try {
+            diskManager.close();
+        } catch (IOException | RuntimeException | Error ex) {
+            primary = recordTeardownError(primary, ex);
+        }
         closed = true;
+        if (primary instanceof IOException ioEx) {
+            throw ioEx;
+        }
+        if (primary instanceof RuntimeException rtEx) {
+            throw rtEx;
+        }
+        if (primary instanceof Error err) {
+            throw err;
+        }
+    }
+
+    private static Throwable recordTeardownError(Throwable primary, Throwable next) {
+        if (primary == null) {
+            return next;
+        }
+        primary.addSuppressed(next);
+        return primary;
     }
 
     private void ensureOpen() {

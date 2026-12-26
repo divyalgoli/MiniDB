@@ -49,6 +49,7 @@ public final class TransactionManager {
     private final AtomicLong nextTxnId;
     private final ConcurrentHashMap<Long, Transaction> activeTransactions = new ConcurrentHashMap<>();
     private final ThreadLocal<Transaction> currentSessionTx = new ThreadLocal<>();
+    private final ThreadLocal<Integer> deferredStatementRollbackDepth = ThreadLocal.withInitial(() -> 0);
     private final ReentrantReadWriteLock checkpointBarrier = new ReentrantReadWriteLock(true);
 
     private volatile boolean failStop = false;
@@ -59,6 +60,7 @@ public final class TransactionManager {
     private boolean closing; // guarded by healthRegistration
     private volatile BooleanSupplier storageHealth; // null if no page storage is registered
     private final CopyOnWriteArrayList<RollbackReconciler> rollbackReconcilers = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<CommitReconciler> commitReconcilers = new CopyOnWriteArrayList<>();
 
     public TransactionManager(LogManager logManager, LockManager lockManager) {
         this(logManager, lockManager, 1L, null);
@@ -117,6 +119,32 @@ public final class TransactionManager {
      */
     public void addRollbackReconciler(RollbackReconciler reconciler) {
         rollbackReconcilers.add(Objects.requireNonNull(reconciler, "reconciler must not be null"));
+    }
+
+    /**
+     * Removes a previously registered rollback reconciler.
+     */
+    public void removeRollbackReconciler(RollbackReconciler reconciler) {
+        if (reconciler != null) {
+            rollbackReconcilers.remove(reconciler);
+        }
+    }
+
+    /**
+     * Registers a callback invoked once after a durable {@code COMMIT} and before Strict 2PL
+     * locks are released.
+     */
+    public void addCommitReconciler(CommitReconciler reconciler) {
+        commitReconcilers.add(Objects.requireNonNull(reconciler, "reconciler must not be null"));
+    }
+
+    /**
+     * Removes a previously registered commit reconciler.
+     */
+    public void removeCommitReconciler(CommitReconciler reconciler) {
+        if (reconciler != null) {
+            commitReconcilers.remove(reconciler);
+        }
     }
 
     /**
@@ -208,6 +236,23 @@ public final class TransactionManager {
 
     public Optional<Transaction> currentTransaction() {
         return Optional.ofNullable(currentSessionTx.get());
+    }
+
+    public void beginDeferredStatementRollback() {
+        deferredStatementRollbackDepth.set(deferredStatementRollbackDepth.get() + 1);
+    }
+
+    public void endDeferredStatementRollback() {
+        int next = deferredStatementRollbackDepth.get() - 1;
+        if (next <= 0) {
+            deferredStatementRollbackDepth.remove();
+        } else {
+            deferredStatementRollbackDepth.set(next);
+        }
+    }
+
+    public boolean isDeferredStatementRollback() {
+        return deferredStatementRollbackDepth.get() > 0;
     }
 
     public Transaction requireActiveTransaction() {
@@ -326,7 +371,22 @@ public final class TransactionManager {
         } finally {
             checkpointBarrier.readLock().unlock();
             if (releaseLocks) {
-                lockManager.unlockAll(tx.getId());
+                if (!this.failStop) {
+                    boolean callbackFailed = false;
+                    try {
+                        runCommitReconcilers(tx);
+                    } catch (IOException | RuntimeException | Error ex) {
+                        this.failStop = true;
+                        callbackFailed = true;
+                        throw ex;
+                    } finally {
+                        if (!callbackFailed) {
+                            lockManager.unlockAll(tx.getId());
+                        }
+                    }
+                } else {
+                    lockManager.unlockAll(tx.getId());
+                }
             }
         }
 
@@ -393,7 +453,7 @@ public final class TransactionManager {
 
         if (releaseLocks) {
             try {
-                runRollbackReconcilers(tx, true);
+                runRollbackReconcilers(tx, true, tx.getBeginLSN());
             } catch (IOException | RuntimeException | Error ex) {
                 enterIncompleteRollbackFailStop(tx);
                 throw ex;
@@ -448,6 +508,7 @@ public final class TransactionManager {
             if (preflight.changedPages()) {
                 requireStorage("roll back to a savepoint in", tx);
             }
+            tx.retainSavepointsUpToLsn(savepointLSN);
             reconcileAfter = tx.getLastLSN() != preUndoLastLsn || preflight.changedPages();
         } catch (InvalidSavepointException ex) {
             // Caller supplied a non-ancestor savepoint: leave transaction ACTIVE, locks held, WAL untouched.
@@ -461,7 +522,7 @@ public final class TransactionManager {
 
         if (reconcileAfter) {
             try {
-                runRollbackReconcilers(tx, false);
+                runRollbackReconcilers(tx, false, savepointLSN);
             } catch (IOException | RuntimeException | Error ex) {
                 enterIncompleteRollbackFailStop(tx);
                 throw ex;
@@ -469,9 +530,15 @@ public final class TransactionManager {
         }
     }
 
-    private void runRollbackReconcilers(Transaction tx, boolean fullRollback) throws IOException {
+    private void runCommitReconcilers(Transaction tx) throws IOException {
+        for (CommitReconciler reconciler : commitReconcilers) {
+            reconciler.reconcileAfterCommit(tx);
+        }
+    }
+
+    private void runRollbackReconcilers(Transaction tx, boolean fullRollback, long targetLSN) throws IOException {
         for (RollbackReconciler reconciler : rollbackReconcilers) {
-            reconciler.reconcileAfterRollback(tx, fullRollback);
+            reconciler.reconcileAfterRollback(tx, fullRollback, targetLSN);
         }
     }
 

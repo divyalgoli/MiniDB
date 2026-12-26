@@ -22,18 +22,21 @@ public final class TableIterator implements Iterator<TableRecord> {
     private final TableHeap tableHeap;
     private final Set<Integer> visitedPages = new HashSet<>();
     private final List<TableRecord> currentBatch = new ArrayList<>();
+    private final long openTxnId;
 
     private int nextPageId;
     private int expectedPrevPageId = Constants.INVALID_PAGE_ID;
     private int batchIndex = 0;
 
-    TableIterator(TableHeap tableHeap) {
+    TableIterator(TableHeap tableHeap, long openTxnId) {
         this.tableHeap = tableHeap;
+        this.openTxnId = openTxnId;
         this.nextPageId = tableHeap.getFirstPageId();
     }
 
     @Override
     public boolean hasNext() {
+        tableHeap.verifyActiveScanTransaction(openTxnId);
         while (batchIndex >= currentBatch.size()) {
             if (nextPageId == Constants.INVALID_PAGE_ID) {
                 return false;

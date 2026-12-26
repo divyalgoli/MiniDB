@@ -92,7 +92,7 @@ public final class TableHeap implements Iterable<TableRecord> {
         return create(bpm, schema, registry, txRuntime, lockResource, txPolicy, true);
     }
 
-    static TableHeap create(
+    public static TableHeap create(
             BufferPoolManager bpm,
             Schema schema,
             PageOwnership registry,
@@ -162,10 +162,25 @@ public final class TableHeap implements Iterable<TableRecord> {
             }
             return heap;
         } catch (IOException | RuntimeException | Error ex) {
-            if (claimed[0]) {
-                registry.releasePage(allocatedFirstPage[0]);
-            }
             handleTxFailure(txManager, tx, ownedTx, savepoint, ex);
+            boolean cleanRollback = !txManager.isFailStop()
+                    && (ownedTx
+                            ? tx.getState() == TransactionState.ABORTED
+                            : (tx.getState() == TransactionState.ACTIVE && !txManager.isDeferredStatementRollback()));
+            if (cleanRollback && claimed[0]) {
+                try {
+                    if (isSlottedPageHeaderZeroed(bpm, allocatedFirstPage[0])) {
+                        registry.releasePage(allocatedFirstPage[0]);
+                    } else {
+                        ex.addSuppressed(new IllegalStateException(
+                                "Rolled-back TableHeap first page " + allocatedFirstPage[0]
+                                        + " is still initialized on disk"
+                        ));
+                    }
+                } catch (Throwable cleanupEx) {
+                    ex.addSuppressed(cleanupEx);
+                }
+            }
             throw ex;
         }
     }
@@ -195,7 +210,7 @@ public final class TableHeap implements Iterable<TableRecord> {
         return open(bpm, schema, firstPageId, registry, txRuntime, lockResource, txPolicy, true);
     }
 
-    static TableHeap open(
+    public static TableHeap open(
             BufferPoolManager bpm,
             Schema schema,
             int firstPageId,
@@ -271,6 +286,10 @@ public final class TableHeap implements Iterable<TableRecord> {
         return firstPageId;
     }
 
+    public TxRuntime getTxRuntime() {
+        return txRuntime;
+    }
+
     /**
      * Inserts {@code tuple} into this table, appending to the tail page or allocating and
      * linking a new tail page when full.
@@ -303,6 +322,13 @@ public final class TableHeap implements Iterable<TableRecord> {
      * Reads the tuple at {@code rid}, validating that {@code rid} belongs to this table.
      */
     public Optional<Tuple> getTuple(RID rid) throws IOException {
+        if (txRuntime == null) {
+            return readTupleLocked(rid);
+        }
+        return runInTx(LockMode.SHARED, (tx, mutator) -> readTupleLocked(rid));
+    }
+
+    private Optional<Tuple> readTupleLocked(RID rid) throws IOException {
         tableLock.lock();
         try {
             ensureUsable();
@@ -425,9 +451,17 @@ public final class TableHeap implements Iterable<TableRecord> {
      * Returns all active {@link TableRecord}s in this table in physical page-chain order.
      */
     public List<TableRecord> scanAll() throws IOException {
+        if (txRuntime == null) {
+            return scanAllDirect();
+        }
+        return runInTx(LockMode.SHARED, (tx, mutator) -> scanAllDirect());
+    }
+
+    /** Startup-only helper used while loading metadata before normal transactions start. */
+    List<TableRecord> scanAllDirect() throws IOException {
         List<TableRecord> results = new ArrayList<>();
+        TableIterator it = new TableIterator(this, -1L);
         try {
-            TableIterator it = iterator();
             while (it.hasNext()) {
                 results.add(it.next());
             }
@@ -439,12 +473,36 @@ public final class TableHeap implements Iterable<TableRecord> {
 
     @Override
     public TableIterator iterator() {
+        long openTxnId = -1L;
+        if (txRuntime != null) {
+            TransactionManager txManager = txRuntime.manager();
+            Transaction tx = txManager.requireActiveTransaction();
+            LockMode held = txManager.getLockManager().getHeldMode(tx.getId(), lockResource).orElse(null);
+            if (held == null) {
+                try {
+                    txManager.acquireSharedLock(tx, lockResource);
+                } catch (IOException ex) {
+                    throw new UncheckedIOException("Failed acquiring shared lock for table scan", ex);
+                }
+            }
+            openTxnId = tx.getId().value();
+        }
         tableLock.lock();
         try {
             ensureUsable();
-            return new TableIterator(this);
+            return new TableIterator(this, openTxnId);
         } finally {
             tableLock.unlock();
+        }
+    }
+
+    void verifyActiveScanTransaction(long openTxnId) {
+        if (txRuntime == null || openTxnId == -1L) {
+            return;
+        }
+        Transaction tx = txRuntime.manager().requireActiveTransaction();
+        if (tx.getId().value() != openTxnId) {
+            throw new IllegalStateException("Active transaction changed during TableIterator scan");
         }
     }
 
@@ -723,20 +781,67 @@ public final class TableHeap implements Iterable<TableRecord> {
         }
     }
 
+    /**
+     * Verifies that WAL rollback zeroed {@code firstPageId}'s slotted header before releasing
+     * page claims for a lazily created heap whose creation was rolled back.
+     */
+    public void releaseRolledBackCreatePages() throws IOException {
+        tableLock.lock();
+        try {
+            if (!isSlottedPageHeaderZeroed(bpm, firstPageId)) {
+                this.unusable = true;
+                throw new IllegalStateException(
+                        "Rolled-back TableHeap first page " + firstPageId + " is still initialized on disk"
+                );
+            }
+            for (int pageId : ownedPageIds) {
+                pageRegistry.releasePage(pageId);
+            }
+            ownedPageIds.clear();
+            this.unusable = true;
+        } finally {
+            tableLock.unlock();
+        }
+    }
+
+    private static boolean isSlottedPageHeaderZeroed(BufferPoolManager bpm, int pageId) throws IOException {
+        Page page = bpm.fetchPage(pageId);
+        try {
+            page.lockRead();
+            try {
+                var buf = page.asByteBuffer();
+                return buf.getLong(0) == 0L && buf.getLong(8) == 0L;
+            } finally {
+                page.unlockRead();
+            }
+        } finally {
+            bpm.unpinPage(pageId, false);
+        }
+    }
+
     @FunctionalInterface
     private interface HeapTxWork<R> {
         R run(Transaction tx, TxPageMutator mutator) throws IOException;
     }
 
     private <R> R runInExclusiveTx(HeapTxWork<R> work) throws IOException {
+        return runInTx(LockMode.EXCLUSIVE, work);
+    }
+
+    private <R> R runInTx(LockMode mode, HeapTxWork<R> work) throws IOException {
         TransactionManager txManager = txRuntime.manager();
         Transaction existing = txManager.currentTransaction().orElse(null);
         boolean ownedTx = existing == null;
         Transaction tx = ownedTx ? txManager.begin(false) : txManager.requireActiveTransaction();
         long savepoint = tx.getLastLSN();
         try {
-            if (txManager.getLockManager().getHeldMode(tx.getId(), lockResource).orElse(null) != LockMode.EXCLUSIVE) {
-                txManager.acquireExclusiveLock(tx, lockResource);
+            LockMode held = txManager.getLockManager().getHeldMode(tx.getId(), lockResource).orElse(null);
+            if (mode == LockMode.EXCLUSIVE) {
+                if (held != LockMode.EXCLUSIVE) {
+                    txManager.acquireExclusiveLock(tx, lockResource);
+                }
+            } else if (held == null) {
+                txManager.acquireSharedLock(tx, lockResource);
             }
             R result;
             tableLock.lock();
@@ -792,7 +897,10 @@ public final class TableHeap implements Iterable<TableRecord> {
                     primary.addSuppressed(rollbackEx);
                 }
             }
-        } else if (tx.getState() == TransactionState.ACTIVE && !txManager.isFailStop() && tx.getLastLSN() > savepoint) {
+        } else if (tx.getState() == TransactionState.ACTIVE
+                && !txManager.isFailStop()
+                && !txManager.isDeferredStatementRollback()
+                && tx.getLastLSN() > savepoint) {
             try {
                 txManager.rollbackTo(tx, savepoint);
             } catch (Throwable rollbackEx) {

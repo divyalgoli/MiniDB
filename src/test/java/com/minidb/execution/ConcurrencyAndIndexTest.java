@@ -7,6 +7,8 @@ import com.minidb.planner.Optimizer;
 import com.minidb.planner.PhysicalPlan;
 import com.minidb.planner.Planner;
 import com.minidb.sql.Parser;
+import com.minidb.tx.LockResource;
+import com.minidb.tx.TransactionManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -67,10 +69,8 @@ class ConcurrencyAndIndexTest {
             });
 
             assertTrue(readerStarted.await(5, TimeUnit.SECONDS));
-            while (!db.getCatalog().getTableStatementLock(tableId).hasQueuedThreads()) {
-                Thread.onSpinWait();
-            }
-            // Proves deterministically that reader blocks cleanly on tableLock while writer is paused.
+            waitForTableContention(db, tableId);
+            // Proves deterministically that reader blocks cleanly on table lock while writer is paused.
             assertFalse(readerFuture.isDone());
 
             allowWriterResume.countDown();
@@ -113,9 +113,7 @@ class ConcurrencyAndIndexTest {
             Future<ExecutionResult> writer2 = pool.submit(() ->
                     db.execute("INSERT INTO items VALUES (2, 30);")
             );
-            while (!db.getCatalog().getTableStatementLock(tableId).hasQueuedThreads()) {
-                Thread.onSpinWait();
-            }
+            waitForTableContention(db, tableId);
             assertFalse(writer2.isDone());
 
             releaseWriter1.countDown();
@@ -282,6 +280,20 @@ class ConcurrencyAndIndexTest {
             );
             PhysicalPlan.IndexScanPlan postIdx = assertInstanceOf(PhysicalPlan.IndexScanPlan.class, postProj.child());
             assertEquals("idx_v", postIdx.index().name());
+        }
+    }
+
+    private static void waitForTableContention(Database db, int tableId) {
+        TransactionManager tm = db.getTransactionManager();
+        if (tm != null) {
+            LockResource res = LockResource.table(tableId);
+            while (!tm.getLockManager().hasQueuedWaiters(res)) {
+                Thread.onSpinWait();
+            }
+        } else {
+            while (!db.getCatalog().getTableStatementLock(tableId).hasQueuedThreads()) {
+                Thread.onSpinWait();
+            }
         }
     }
 

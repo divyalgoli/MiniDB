@@ -14,6 +14,7 @@ import com.minidb.execution.QueryResult;
 import com.minidb.execution.UpdateResult;
 import com.minidb.planner.PlanningException;
 import com.minidb.sql.SqlParseException;
+import com.minidb.tx.TransactionException;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -94,7 +95,10 @@ public final class Repl {
                 out.println("  .tables           List all tables");
                 out.println("  .schema <table>   Show schema for a table");
                 out.println("  .exit / .quit     Exit the REPL");
-                out.println("SQL statements end with ';'.");
+                out.println("SQL statements end with ';':");
+                out.println("  CREATE TABLE / CREATE INDEX / INSERT / SELECT / UPDATE / DELETE");
+                out.println("  BEGIN; / COMMIT; / ROLLBACK;");
+                out.println("  SAVEPOINT <name>; / ROLLBACK TO SAVEPOINT <name>; / RELEASE SAVEPOINT <name>;");
             }
             case ".tables" -> {
                 try {
@@ -149,7 +153,7 @@ public final class Repl {
             for (ExecutionResult result : results) {
                 printResult(result);
             }
-        } catch (SqlParseException | PlanningException | ExecutionException
+        } catch (SqlParseException | PlanningException | ExecutionException | TransactionException
                  | IllegalArgumentException | IllegalStateException | IOException ex) {
             out.println("Error: " + ex.getMessage());
         }

@@ -32,6 +32,12 @@ public enum TokenType {
     BOOLEAN,
     BOOL,
     VARCHAR,
+    BEGIN,
+    COMMIT,
+    ROLLBACK,
+    SAVEPOINT,
+    RELEASE,
+    TO,
 
     // Identifiers and literals
     IDENT,

@@ -20,7 +20,13 @@ public sealed interface LogicalPlan
         LogicalPlan.LogicalFilter,
         LogicalPlan.LogicalProject,
         LogicalPlan.LogicalUpdate,
-        LogicalPlan.LogicalDelete {
+        LogicalPlan.LogicalDelete,
+        LogicalPlan.LogicalBeginTx,
+        LogicalPlan.LogicalCommitTx,
+        LogicalPlan.LogicalRollbackTx,
+        LogicalPlan.LogicalSavepoint,
+        LogicalPlan.LogicalRollbackToSavepoint,
+        LogicalPlan.LogicalReleaseSavepoint {
 
     record BoundAssignment(int columnIndex, BoundExpression value) {
         public BoundAssignment {
@@ -85,5 +91,32 @@ public sealed interface LogicalPlan
     }
 
     record LogicalDelete(TableInfo table, LogicalPlan child) implements LogicalPlan {
+    }
+
+    record LogicalBeginTx() implements LogicalPlan {
+    }
+
+    record LogicalCommitTx() implements LogicalPlan {
+    }
+
+    record LogicalRollbackTx() implements LogicalPlan {
+    }
+
+    record LogicalSavepoint(String name) implements LogicalPlan {
+        public LogicalSavepoint {
+            Objects.requireNonNull(name, "name must not be null");
+        }
+    }
+
+    record LogicalRollbackToSavepoint(String name) implements LogicalPlan {
+        public LogicalRollbackToSavepoint {
+            Objects.requireNonNull(name, "name must not be null");
+        }
+    }
+
+    record LogicalReleaseSavepoint(String name) implements LogicalPlan {
+        public LogicalReleaseSavepoint {
+            Objects.requireNonNull(name, "name must not be null");
+        }
     }
 }
