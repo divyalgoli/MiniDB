@@ -4,9 +4,19 @@ import com.minidb.common.PageOwnership;
 import com.minidb.storage.BufferPoolManager;
 import com.minidb.storage.DiskManager;
 import com.minidb.storage.Page;
+import com.minidb.tx.AllocationResult;
+import com.minidb.tx.DirectTxPolicy;
+import com.minidb.tx.LockMode;
+import com.minidb.tx.LockResource;
+import com.minidb.tx.Transaction;
+import com.minidb.tx.TransactionManager;
+import com.minidb.tx.TransactionState;
+import com.minidb.tx.TxPageMutator;
+import com.minidb.tx.TxRuntime;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,6 +75,8 @@ public final class Catalog {
     private final DiskManager diskManager;
     private final PageOwnershipRegistry pageRegistry;
     private final TableHeap catalogHeap;
+    private final TxRuntime txRuntime;
+    private final DirectTxPolicy txPolicy;
     private final Map<String, TableInfo> tablesByName = new LinkedHashMap<>();
     private final Map<Integer, TableInfo> tablesById = new HashMap<>();
     private final ConcurrentHashMap<Integer, ReentrantReadWriteLock> tableStatementLocks = new ConcurrentHashMap<>();
@@ -73,6 +85,7 @@ public final class Catalog {
     private int nextTableId;
     private int tableCount;
     private IndexHeaderState indexHeaderState;
+    private TableHeap pendingCreatedTableHeap;
     private boolean unusable;
 
     private Catalog(
@@ -80,6 +93,8 @@ public final class Catalog {
             DiskManager diskManager,
             PageOwnershipRegistry pageRegistry,
             TableHeap catalogHeap,
+            TxRuntime txRuntime,
+            DirectTxPolicy txPolicy,
             int nextTableId,
             int tableCount,
             IndexHeaderState indexHeaderState
@@ -88,6 +103,8 @@ public final class Catalog {
         this.diskManager = diskManager;
         this.pageRegistry = pageRegistry;
         this.catalogHeap = catalogHeap;
+        this.txRuntime = txRuntime;
+        this.txPolicy = txPolicy;
         this.nextTableId = nextTableId;
         this.tableCount = tableCount;
         this.indexHeaderState = indexHeaderState;
@@ -96,7 +113,7 @@ public final class Catalog {
 
     /**
      * Opens an existing database catalog from Page 0, or initializes a new catalog on an
-     * empty database ({@code diskManager.getPageCount() == 0}).
+     * empty database ({@code diskManager.getPageCount() == 0}) in legacy non-WAL mode.
      */
     public static Catalog open(BufferPoolManager bpm, DiskManager diskManager) throws IOException {
         Objects.requireNonNull(bpm, "bpm must not be null");
@@ -106,7 +123,99 @@ public final class Catalog {
         if (diskManager.getPageCount() == 0) {
             return initializeNewCatalog(bpm, diskManager, registry);
         }
-        return loadExistingCatalog(bpm, diskManager, registry);
+        return loadExistingCatalog(bpm, diskManager, registry, null, DirectTxPolicy.NONE);
+    }
+
+    /**
+     * Opens an existing WAL-backed database catalog or initializes Page 0 and the system catalog
+     * heap inside an atomic WAL transaction.
+     */
+    public static Catalog open(
+            BufferPoolManager bpm,
+            DiskManager diskManager,
+            TxRuntime txRuntime
+    ) throws IOException {
+        Objects.requireNonNull(bpm, "bpm must not be null");
+        Objects.requireNonNull(diskManager, "diskManager must not be null");
+        Objects.requireNonNull(txRuntime, "txRuntime must not be null");
+        if (!bpm.isWalEnforced() || bpm.getWalController() != txRuntime.manager().getLogManager()) {
+            throw new IllegalStateException("Catalog TxRuntime and BufferPoolManager must share one WAL");
+        }
+
+        PageOwnershipRegistry registry = new PageOwnershipRegistry();
+        Catalog catalog;
+        if (diskManager.getPageCount() == 0) {
+            catalog = initializeNewCatalogTx(bpm, diskManager, registry, txRuntime);
+        } else {
+            catalog = loadExistingCatalog(bpm, diskManager, registry, txRuntime, DirectTxPolicy.AUTO_COMMIT);
+        }
+        txRuntime.manager().addRollbackReconciler(catalog::reconcileAfterRollback);
+        return catalog;
+    }
+
+    private static Catalog initializeNewCatalogTx(
+            BufferPoolManager bpm,
+            DiskManager diskManager,
+            PageOwnershipRegistry registry,
+            TxRuntime txRuntime
+    ) throws IOException {
+        TransactionManager txManager = txRuntime.manager();
+        Transaction existing = txManager.currentTransaction().orElse(null);
+        boolean ownedTx = existing == null;
+        Transaction tx = ownedTx ? txManager.begin(false) : txManager.requireActiveTransaction();
+        long savepoint = tx.getLastLSN();
+        boolean metaClaimed = false;
+        TableHeap catalogHeap = null;
+        try {
+            if (txManager.getLockManager().getHeldMode(tx.getId(), LockResource.CATALOG).orElse(null)
+                    != LockMode.EXCLUSIVE) {
+                txManager.acquireExclusiveLock(tx, LockResource.CATALOG);
+            }
+            AllocationResult<Void> metaAlloc = txRuntime.mutator().allocate(tx, LockResource.CATALOG, scratch -> null);
+            if (metaAlloc.pageId() != CATALOG_META_PAGE_ID) {
+                throw new IllegalStateException("Expected catalog meta page ID 0, got " + metaAlloc.pageId());
+            }
+            registry.claimPage(CATALOG_META_PAGE_ID);
+            metaClaimed = true;
+
+            catalogHeap = TableHeap.create(
+                    bpm, CATALOG_SCHEMA, registry, txRuntime, LockResource.CATALOG, DirectTxPolicy.AUTO_COMMIT, false
+            );
+            int catalogFirstPageId = catalogHeap.getFirstPageId();
+            txRuntime.mutator().mutate(tx, LockResource.CATALOG, CATALOG_META_PAGE_ID, scratch -> {
+                ByteBuffer buf = scratch.asByteBuffer();
+                buf.putInt(MAGIC_OFFSET, MAGIC);
+                buf.putInt(VERSION_OFFSET, FORMAT_VERSION);
+                buf.putInt(NEXT_TABLE_ID_OFFSET, 1);
+                buf.putInt(CATALOG_HEAP_FIRST_PAGE_OFFSET, catalogFirstPageId);
+                buf.putInt(TABLE_COUNT_OFFSET, 0);
+                return null;
+            });
+
+            if (ownedTx) {
+                txManager.commit(tx);
+            }
+            return new Catalog(
+                    bpm,
+                    diskManager,
+                    registry,
+                    catalogHeap,
+                    txRuntime,
+                    DirectTxPolicy.AUTO_COMMIT,
+                    1,
+                    0,
+                    new IndexHeaderState(0, 0, 0)
+            );
+        } catch (IOException | RuntimeException | Error ex) {
+            if (catalogHeap != null) {
+                catalogHeap.releaseAllOwnedPages();
+            }
+            if (metaClaimed) {
+                registry.releasePage(CATALOG_META_PAGE_ID);
+            }
+            rollbackCatalogTxOnFailure(txManager, tx, ownedTx, savepoint, ex);
+            throw ex;
+        }
     }
 
     private static Catalog initializeNewCatalog(
@@ -133,6 +242,8 @@ public final class Catalog {
                 diskManager,
                 registry,
                 catalogHeap,
+                null,
+                DirectTxPolicy.NONE,
                 1,
                 0,
                 new IndexHeaderState(0, 0, 0)
@@ -142,7 +253,9 @@ public final class Catalog {
     private static Catalog loadExistingCatalog(
             BufferPoolManager bpm,
             DiskManager diskManager,
-            PageOwnershipRegistry registry
+            PageOwnershipRegistry registry,
+            TxRuntime txRuntime,
+            DirectTxPolicy txPolicy
     ) throws IOException {
         registry.claimPage(CATALOG_META_PAGE_ID);
 
@@ -205,7 +318,10 @@ public final class Catalog {
         }
 
         // TableHeap.open claims all catalogHeap pages in the shared registry.
-        TableHeap catalogHeap = TableHeap.open(bpm, CATALOG_SCHEMA, catalogHeapFirstPageId, registry);
+        TableHeap catalogHeap = txRuntime == null
+                ? TableHeap.open(bpm, CATALOG_SCHEMA, catalogHeapFirstPageId, registry)
+                : TableHeap.open(bpm, CATALOG_SCHEMA, catalogHeapFirstPageId, registry,
+                        txRuntime, LockResource.CATALOG, txPolicy, false);
         List<TableRecord> records = catalogHeap.scanAll();
 
         Catalog catalog = new Catalog(
@@ -213,6 +329,8 @@ public final class Catalog {
                 diskManager,
                 registry,
                 catalogHeap,
+                txRuntime,
+                txPolicy,
                 headerNextTableId,
                 headerTableCount,
                 new IndexHeaderState(headerNextIndexId, indexHeapFirstPageId, headerIndexCount)
@@ -239,7 +357,10 @@ public final class Catalog {
             }
 
             // TableHeap.open claims all pages in this user table's chain in the shared registry.
-            TableHeap userHeap = TableHeap.open(bpm, meta.schema(), meta.firstPageId(), registry);
+            TableHeap userHeap = txRuntime == null
+                    ? TableHeap.open(bpm, meta.schema(), meta.firstPageId(), registry)
+                    : TableHeap.open(bpm, meta.schema(), meta.firstPageId(), registry,
+                            txRuntime, LockResource.table(meta.tableId()), txPolicy, false);
             TableInfo info = new TableInfo(meta, userHeap);
             catalog.tablesByName.put(normalizedName, info);
             catalog.tablesById.put(meta.tableId(), info);
@@ -261,6 +382,13 @@ public final class Catalog {
      * the runtime {@link TableInfo}.
      */
     public TableInfo createTable(String name, Schema schema) throws IOException {
+        if (txRuntime == null) {
+            return createTableLegacy(name, schema);
+        }
+        return createTableTx(name, schema);
+    }
+
+    private TableInfo createTableLegacy(String name, Schema schema) throws IOException {
         catalogLock.lock();
         try {
             ensureUsable();
@@ -313,6 +441,137 @@ public final class Catalog {
             return info;
         } finally {
             catalogLock.unlock();
+        }
+    }
+
+    private TableInfo createTableTx(String name, Schema schema) throws IOException {
+        catalogLock.lock();
+        try {
+            ensureUsable();
+            Objects.requireNonNull(schema, "schema must not be null");
+            if (name == null || name.isBlank()) {
+                throw new IllegalArgumentException("Table name must not be null or blank");
+            }
+            if (tablesByName.containsKey(normalize(name))) {
+                throw new IllegalArgumentException("Table already exists: " + name);
+            }
+            if (nextTableId == Integer.MAX_VALUE) {
+                throw new IllegalStateException("Maximum table ID limit reached");
+            }
+            TableMetadata candidateMeta = new TableMetadata(nextTableId, name, schema, 1);
+            byte[] candidateBytes = candidateMeta.toCatalogTuple(CATALOG_SCHEMA).serialize();
+            if (candidateBytes.length > TableHeap.MAX_TUPLE_BYTES) {
+                throw new IllegalArgumentException(
+                        "Serialized catalog metadata exceeds " + TableHeap.MAX_TUPLE_BYTES + " bytes"
+                );
+            }
+        } finally {
+            catalogLock.unlock();
+        }
+
+        TransactionManager txManager = txRuntime.manager();
+        Transaction existing = txManager.currentTransaction().orElse(null);
+        boolean ownedTx = existing == null;
+        Transaction tx = ownedTx ? txManager.begin(false) : txManager.requireActiveTransaction();
+        long savepoint = tx.getLastLSN();
+        try {
+            if (txManager.getLockManager().getHeldMode(tx.getId(), LockResource.CATALOG).orElse(null)
+                    != LockMode.EXCLUSIVE) {
+                txManager.acquireExclusiveLock(tx, LockResource.CATALOG);
+            }
+
+            TableInfo info;
+            String normalizedName;
+            int assignedTableId;
+            boolean lockHeld = true;
+            catalogLock.lock();
+            try {
+                ensureUsable();
+                normalizedName = normalize(name);
+                if (tablesByName.containsKey(normalizedName)) {
+                    throw new IllegalArgumentException("Table already exists: " + name);
+                }
+                if (nextTableId == Integer.MAX_VALUE) {
+                    throw new IllegalStateException("Maximum table ID limit reached");
+                }
+                assignedTableId = nextTableId;
+                int updatedNextTableId = assignedTableId + 1;
+                int updatedTableCount = tableCount + 1;
+
+                LockResource tableResource = LockResource.table(assignedTableId);
+                if (txManager.getLockManager().getHeldMode(tx.getId(), tableResource).orElse(null)
+                        != LockMode.EXCLUSIVE) {
+                    txManager.acquireExclusiveLock(tx, tableResource);
+                }
+
+                TableHeap userHeap = TableHeap.create(
+                        bpm, schema, pageRegistry, txRuntime, tableResource, txPolicy, false
+                );
+                this.pendingCreatedTableHeap = userHeap;
+                try {
+                    TableMetadata persistedMeta = new TableMetadata(
+                            assignedTableId, name, schema, userHeap.getFirstPageId()
+                    );
+                    catalogHeap.insertTuple(persistedMeta.toCatalogTuple(CATALOG_SCHEMA));
+                    txRuntime.mutator().mutate(tx, LockResource.CATALOG, CATALOG_META_PAGE_ID, scratch -> {
+                        ByteBuffer buf = scratch.asByteBuffer();
+                        buf.putInt(NEXT_TABLE_ID_OFFSET, updatedNextTableId);
+                        buf.putInt(TABLE_COUNT_OFFSET, updatedTableCount);
+                        return null;
+                    });
+                    info = new TableInfo(persistedMeta, userHeap);
+                } finally {
+                    if (ownedTx) {
+                        // Defer publication until commit succeeds so other sessions never see uncommitted DDL.
+                        catalogLock.unlock();
+                        lockHeld = false;
+                    }
+                }
+
+                if (!ownedTx) {
+                    tablesByName.put(normalizedName, info);
+                    tablesById.put(assignedTableId, info);
+                    tableStatementLocks.put(assignedTableId, new ReentrantReadWriteLock());
+                    nextTableId = updatedNextTableId;
+                    tableCount = updatedTableCount;
+                    this.pendingCreatedTableHeap = null;
+                }
+            } finally {
+                if (lockHeld) {
+                    catalogLock.unlock();
+                }
+            }
+
+            if (ownedTx) {
+                txManager.commit(tx);
+                catalogLock.lock();
+                try {
+                    tablesByName.put(normalizedName, info);
+                    tablesById.put(assignedTableId, info);
+                    tableStatementLocks.put(assignedTableId, new ReentrantReadWriteLock());
+                    nextTableId = assignedTableId + 1;
+                    tableCount++;
+                    pendingCreatedTableHeap = null;
+                } finally {
+                    catalogLock.unlock();
+                }
+            }
+            return info;
+        } catch (IOException | RuntimeException | Error ex) {
+            rollbackCatalogTxOnFailure(txManager, tx, ownedTx, savepoint, ex);
+            catalogLock.lock();
+            try {
+                if (pendingCreatedTableHeap != null) {
+                    pendingCreatedTableHeap.releaseAllOwnedPages();
+                    pendingCreatedTableHeap = null;
+                }
+                if (txManager.isFailStop()) {
+                    this.unusable = true;
+                }
+            } finally {
+                catalogLock.unlock();
+            }
+            throw ex;
         }
     }
 
@@ -375,7 +634,7 @@ public final class Catalog {
     public boolean isUnusable() {
         catalogLock.lock();
         try {
-            return unusable;
+            return unusable || (txRuntime != null && txRuntime.manager().isFailStop());
         } finally {
             catalogLock.unlock();
         }
@@ -415,37 +674,212 @@ public final class Catalog {
         }
     }
 
+    /**
+     * Updates the index catalog header counters stored on Page 0.
+     *
+     * <p><strong>Lock order contract:</strong> in WAL-enabled mode ({@code txRuntime != null}),
+     * callers must acquire {@link LockResource#CATALOG} in {@code EXCLUSIVE} mode before acquiring
+     * {@code catalogLock} (i.e., do not invoke this from inside {@link #withCatalogLock} without
+     * already holding {@code LockResource.CATALOG} {@code EXCLUSIVE}).
+     */
     public void updateIndexHeaderState(
             int nextIndexId,
             int indexCatalogHeapFirstPageId,
             int indexCount
     ) throws IOException {
+        if (txRuntime == null) {
+            catalogLock.lock();
+            try {
+                ensureUsable();
+                Page metaPage = bpm.fetchPage(CATALOG_META_PAGE_ID);
+                try {
+                    metaPage.lockWrite();
+                    try {
+                        ByteBuffer buf = metaPage.asByteBuffer();
+                        buf.putInt(NEXT_INDEX_ID_OFFSET, nextIndexId);
+                        buf.putInt(INDEX_CATALOG_HEAP_FIRST_PAGE_OFFSET, indexCatalogHeapFirstPageId);
+                        buf.putInt(INDEX_COUNT_OFFSET, indexCount);
+                        metaPage.markDirty();
+                    } finally {
+                        metaPage.unlockWrite();
+                    }
+                } finally {
+                    bpm.unpinPage(CATALOG_META_PAGE_ID, false);
+                }
+                bpm.flushPage(CATALOG_META_PAGE_ID);
+                diskManager.flush();
+                this.indexHeaderState = new IndexHeaderState(nextIndexId, indexCatalogHeapFirstPageId, indexCount);
+            } catch (IOException | RuntimeException ex) {
+                this.unusable = true;
+                throw ex;
+            } finally {
+                catalogLock.unlock();
+            }
+            return;
+        }
+
         catalogLock.lock();
         try {
             ensureUsable();
-            Page metaPage = bpm.fetchPage(CATALOG_META_PAGE_ID);
+        } finally {
+            catalogLock.unlock();
+        }
+
+        TransactionManager txManager = txRuntime.manager();
+        Transaction existing = txManager.currentTransaction().orElse(null);
+        boolean ownedTx = existing == null;
+        Transaction tx = ownedTx ? txManager.begin(false) : txManager.requireActiveTransaction();
+        long savepoint = tx.getLastLSN();
+        try {
+            if (txManager.getLockManager().getHeldMode(tx.getId(), LockResource.CATALOG).orElse(null)
+                    != LockMode.EXCLUSIVE) {
+                txManager.acquireExclusiveLock(tx, LockResource.CATALOG);
+            }
+            boolean lockHeld = true;
+            catalogLock.lock();
             try {
-                metaPage.lockWrite();
-                try {
-                    ByteBuffer buf = metaPage.asByteBuffer();
+                ensureUsable();
+                txRuntime.mutator().mutate(tx, LockResource.CATALOG, CATALOG_META_PAGE_ID, scratch -> {
+                    ByteBuffer buf = scratch.asByteBuffer();
                     buf.putInt(NEXT_INDEX_ID_OFFSET, nextIndexId);
                     buf.putInt(INDEX_CATALOG_HEAP_FIRST_PAGE_OFFSET, indexCatalogHeapFirstPageId);
                     buf.putInt(INDEX_COUNT_OFFSET, indexCount);
-                    metaPage.markDirty();
-                } finally {
-                    metaPage.unlockWrite();
+                    return null;
+                });
+                if (ownedTx) {
+                    catalogLock.unlock();
+                    lockHeld = false;
+                } else {
+                    this.indexHeaderState = new IndexHeaderState(nextIndexId, indexCatalogHeapFirstPageId, indexCount);
                 }
             } finally {
-                bpm.unpinPage(CATALOG_META_PAGE_ID, false);
+                if (lockHeld) {
+                    catalogLock.unlock();
+                }
             }
-            bpm.flushPage(CATALOG_META_PAGE_ID);
-            diskManager.flush();
-            this.indexHeaderState = new IndexHeaderState(nextIndexId, indexCatalogHeapFirstPageId, indexCount);
-        } catch (IOException | RuntimeException ex) {
+            if (ownedTx) {
+                txManager.commit(tx);
+                catalogLock.lock();
+                try {
+                    this.indexHeaderState = new IndexHeaderState(nextIndexId, indexCatalogHeapFirstPageId, indexCount);
+                } finally {
+                    catalogLock.unlock();
+                }
+            }
+        } catch (IOException | RuntimeException | Error ex) {
+            rollbackCatalogTxOnFailure(txManager, tx, ownedTx, savepoint, ex);
+            if (txManager.isFailStop()) {
+                markUnusable();
+            }
+            throw ex;
+        }
+    }
+
+    /**
+     * Reconciles in-memory catalog counters, table registries, and affected {@link TableHeap}
+     * page chains with restored Page 0 / catalog-heap bytes after WAL rollback.
+     */
+    public void reconcileAfterRollback(Transaction tx, boolean fullRollback) throws IOException {
+        Objects.requireNonNull(tx, "tx must not be null");
+        catalogLock.lock();
+        try {
+            if (unusable) {
+                return;
+            }
+            if (pendingCreatedTableHeap != null) {
+                pendingCreatedTableHeap.releaseAllOwnedPages();
+                pendingCreatedTableHeap = null;
+            }
+
+            boolean heldCatalogX = txRuntime.manager().getLockManager()
+                    .getHeldMode(tx.getId(), LockResource.CATALOG).orElse(null) == LockMode.EXCLUSIVE;
+
+            if (heldCatalogX) {
+                catalogHeap.reconcileChainFromRoot();
+                Page metaPage = bpm.fetchPage(CATALOG_META_PAGE_ID);
+                int restoredNextTableId;
+                int restoredTableCount;
+                IndexHeaderState restoredIndexHeader;
+                try {
+                    metaPage.lockRead();
+                    try {
+                        ByteBuffer buf = metaPage.asByteBuffer();
+                        restoredNextTableId = buf.getInt(NEXT_TABLE_ID_OFFSET);
+                        restoredTableCount = buf.getInt(TABLE_COUNT_OFFSET);
+                        restoredIndexHeader = new IndexHeaderState(
+                                buf.getInt(NEXT_INDEX_ID_OFFSET),
+                                buf.getInt(INDEX_CATALOG_HEAP_FIRST_PAGE_OFFSET),
+                                buf.getInt(INDEX_COUNT_OFFSET)
+                        );
+                    } finally {
+                        metaPage.unlockRead();
+                    }
+                } finally {
+                    bpm.unpinPage(CATALOG_META_PAGE_ID, false);
+                }
+
+                List<Integer> droppedIds = new ArrayList<>();
+                for (TableInfo info : tablesById.values()) {
+                    if (info.tableId() >= restoredNextTableId) {
+                        droppedIds.add(info.tableId());
+                    }
+                }
+                for (int droppedId : droppedIds) {
+                    TableInfo dropped = tablesById.remove(droppedId);
+                    if (dropped != null) {
+                        tablesByName.remove(normalize(dropped.name()));
+                        tableStatementLocks.remove(droppedId);
+                        dropped.tableHeap().releaseAllOwnedPages();
+                    }
+                }
+                if (tablesById.size() != restoredTableCount) {
+                    this.unusable = true;
+                    throw new IllegalStateException(
+                            "Catalog rollback reconciliation count mismatch: expected " + restoredTableCount
+                                    + ", found " + tablesById.size()
+                    );
+                }
+                this.nextTableId = restoredNextTableId;
+                this.tableCount = restoredTableCount;
+                this.indexHeaderState = restoredIndexHeader;
+            }
+
+            for (TableInfo info : tablesById.values()) {
+                if (txRuntime.manager().getLockManager()
+                        .getHeldMode(tx.getId(), LockResource.table(info.tableId())).orElse(null)
+                        == LockMode.EXCLUSIVE) {
+                    info.tableHeap().reconcileChainFromRoot();
+                }
+            }
+        } catch (IOException | RuntimeException | Error ex) {
             this.unusable = true;
             throw ex;
         } finally {
             catalogLock.unlock();
+        }
+    }
+
+    private static void rollbackCatalogTxOnFailure(
+            TransactionManager txManager,
+            Transaction tx,
+            boolean ownedTx,
+            long savepoint,
+            Throwable primary
+    ) {
+        if (ownedTx) {
+            if (tx.getState() == TransactionState.ACTIVE && !txManager.isFailStop()) {
+                try {
+                    txManager.rollback(tx);
+                } catch (Throwable rollbackEx) {
+                    primary.addSuppressed(rollbackEx);
+                }
+            }
+        } else if (tx.getState() == TransactionState.ACTIVE && !txManager.isFailStop() && tx.getLastLSN() > savepoint) {
+            try {
+                txManager.rollbackTo(tx, savepoint);
+            } catch (Throwable rollbackEx) {
+                primary.addSuppressed(rollbackEx);
+            }
         }
     }
 
@@ -516,7 +950,7 @@ public final class Catalog {
     }
 
     private void ensureUsable() {
-        if (unusable) {
+        if (unusable || (txRuntime != null && txRuntime.manager().isFailStop())) {
             throw new IllegalStateException(
                     "Catalog is in an inconsistent fail-stop state after a partial persistent mutation"
             );

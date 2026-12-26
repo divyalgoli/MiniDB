@@ -35,7 +35,15 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class BufferPoolManager implements AutoCloseable {
 
+    /** Callback invoked while allocating a new page so WAL {@code PAGE_ALLOCATE} is durable before disk extension. */
+    @FunctionalInterface
+    public interface AllocationLogger {
+        long logAndForceAllocation(int newPageId, int prevPageCount) throws IOException;
+    }
+
     interface PageStore {
+        int getPageCount();
+
         int allocatePage() throws IOException;
 
         void readPage(int pageId, byte[] pageData) throws IOException;
@@ -192,9 +200,12 @@ public final class BufferPoolManager implements AutoCloseable {
         }
     }
 
-    /**
-     * Returns the controller supplied at construction, or {@code null} for a legacy pool.
-     */
+    /** Returns the number of allocated pages in the backing store. */
+    public int getPageCount() {
+        return pageStore.getPageCount();
+    }
+
+    /** Returns the controller supplied at construction, or {@code null} for a legacy pool. */
     public WalLogController getWalController() {
         return walController;
     }
@@ -216,6 +227,11 @@ public final class BufferPoolManager implements AutoCloseable {
             @Override
             public boolean isAvailable() {
                 return !diskManager.isClosed();
+            }
+
+            @Override
+            public int getPageCount() {
+                return diskManager.getPageCount();
             }
 
             @Override
@@ -335,6 +351,71 @@ public final class BufferPoolManager implements AutoCloseable {
             candidate.reset();
             candidate.setPageId(newPageId);
             candidate.setPinCount(1);
+            pageTable.put(newPageId, candidateFrameId);
+            return candidate;
+        } finally {
+            poolLock.unlock();
+        }
+    }
+
+    /**
+     * Reserves a buffer frame (evicting and flushing any dirty victim first), invokes
+     * {@code logger} to append and force {@code PAGE_ALLOCATE}, extends the backing store only after
+     * WAL durability succeeds, and returns the new pinned frame with {@code pageLSN = allocLSN}.
+     *
+     * @throws IllegalStateException   if not in strict WAL-enforced mode or closed
+     * @throws BufferPoolFullException if all frames are currently pinned
+     * @throws IOException             if dirty-victim flush, WAL logging/force, or disk allocation fails
+     */
+    public Page newPageWithLog(AllocationLogger logger) throws IOException {
+        Objects.requireNonNull(logger, "logger must not be null");
+        poolLock.lock();
+        try {
+            ensureOpen();
+            if (!isWalEnforced()) {
+                throw new IllegalStateException("WAL-logged page allocation requires a strict WAL-enforced pool");
+            }
+
+            boolean fromFreeList = !freeList.isEmpty();
+            int candidateFrameId = fromFreeList ? freeList.peekFirst() : replacer.peekVictim();
+            if (candidateFrameId == Constants.INVALID_PAGE_ID) {
+                throw new BufferPoolFullException(
+                        "All " + frames.length + " buffer pool frames are pinned"
+                );
+            }
+
+            Page candidate = frames[candidateFrameId];
+            int oldPageId = candidate.getPageId();
+            if (oldPageId != Constants.INVALID_PAGE_ID) {
+                flushFrameToDisk(candidate);
+            }
+
+            int nextPageId = pageStore.getPageCount();
+            long allocLSN = logger.logAndForceAllocation(nextPageId, nextPageId);
+            if (allocLSN <= Constants.INVALID_LSN) {
+                throw new IllegalStateException("Invalid allocation LSN returned: " + allocLSN);
+            }
+
+            int newPageId = pageStore.allocatePage();
+            if (newPageId != nextPageId) {
+                throw new IOException(
+                        "Allocated pageId mismatch: expected " + nextPageId + ", got " + newPageId
+                );
+            }
+            if (oldPageId != Constants.INVALID_PAGE_ID) {
+                pageTable.remove(oldPageId);
+            }
+
+            commitFrameSelection(fromFreeList, candidateFrameId);
+            candidate.lockWrite();
+            try {
+                candidate.reset();
+                candidate.setPageId(newPageId);
+                candidate.setPinCount(1);
+                candidate.setPageLSN(allocLSN);
+            } finally {
+                candidate.unlockWrite();
+            }
             pageTable.put(newPageId, candidateFrameId);
             return candidate;
         } finally {
@@ -503,6 +584,34 @@ public final class BufferPoolManager implements AutoCloseable {
             }
             ensureNoPinnedPages("close");
             flushAllPagesInternal();
+            closed = true;
+        } finally {
+            poolLock.unlock();
+        }
+    }
+
+    /**
+     * Discards all cached frames (including dirty or pinned uncommitted/IN_DOUBT frames) without
+     * writing to {@link DiskManager} and marks this pool closed. Used during fail-stop shutdown.
+     */
+    public void closeDiscardingDirtyOnFailStop() {
+        poolLock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            for (int i = 0; i < frames.length; i++) {
+                Page frame = frames[i];
+                frame.lockWrite();
+                try {
+                    frame.reset();
+                } finally {
+                    frame.unlockWrite();
+                }
+                replacer.pin(i);
+            }
+            pageTable.clear();
+            freeList.clear();
             closed = true;
         } finally {
             poolLock.unlock();

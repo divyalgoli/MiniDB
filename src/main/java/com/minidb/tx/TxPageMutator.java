@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * The logged path for changing an existing page inside a transaction. A change is made on a scratch
@@ -48,6 +49,7 @@ public final class TxPageMutator {
     private final TransactionManager txManager;
     private final BufferPoolManager pool;
     private final ImageInstaller installer;
+    private final ReentrantLock allocationLock = new ReentrantLock();
 
     public TxPageMutator(TransactionManager txManager, BufferPoolManager pool) {
         this(txManager, pool, Page::installImage);
@@ -101,6 +103,80 @@ public final class TxPageMutator {
                         failStop(tx, failure);
                     }
                     throw failure;
+                }
+            });
+        } finally {
+            MUTATING.remove();
+        }
+    }
+
+    /**
+     * Allocates a new zeroed page with {@code PAGE_ALLOCATE} appended and forced to the WAL before
+     * extending {@code DiskManager}.
+     */
+    public AllocationResult<Void> allocate(Transaction tx, LockResource resource) throws IOException {
+        return allocate(tx, resource, scratch -> null);
+    }
+
+    /**
+     * Allocates a new page (appending and forcing {@code PAGE_ALLOCATE} before extending disk) and
+     * applies {@code initialEdit} as a logged {@code PAGE_WRITE}.
+     */
+    public <R> AllocationResult<R> allocate(Transaction tx, LockResource resource, PageEdit<R> initialEdit)
+            throws IOException {
+        if (MUTATING.get() != null) {
+            throw new TransactionException("Nested page mutation is not allowed on one thread");
+        }
+        checkPreconditions(tx, resource, initialEdit);
+
+        MUTATING.set(Boolean.TRUE);
+        try {
+            return txManager.withCheckpointReadLock(() -> {
+                requireStorage();
+                long[] allocAppendBase = {NOT_APPENDING};
+                long[] allocLsnHolder = {Constants.INVALID_LSN};
+                Page page;
+                allocationLock.lock();
+                try {
+                    page = pool.newPageWithLog((newPageId, prevPageCount) -> {
+                        allocAppendBase[0] = tx.getLastLSN();
+                        long allocLsn = txManager.logPageAllocate(tx, newPageId, prevPageCount);
+                        txManager.getLogManager().flushTo(allocLsn);
+                        allocLsnHolder[0] = allocLsn;
+                        return allocLsn;
+                    });
+                } catch (Throwable failure) {
+                    if (allocAppendBase[0] != NOT_APPENDING && tx.getLastLSN() != allocAppendBase[0]) {
+                        failStop(tx, failure);
+                    }
+                    throw failure;
+                } finally {
+                    allocationLock.unlock();
+                }
+
+                int newPageId = page.getPageId();
+                long[] writeAppendBase = {NOT_APPENDING};
+                Throwable failure = null;
+                try {
+                    MutationResult<R> editResult = mutateLatched(tx, page, newPageId, initialEdit, writeAppendBase);
+                    return new AllocationResult<>(newPageId, allocLsnHolder[0], editResult.value(), editResult.lsn());
+                } catch (Throwable t) {
+                    failure = t;
+                    if (writeAppendBase[0] != NOT_APPENDING && tx.getLastLSN() != writeAppendBase[0]) {
+                        failStop(tx, t);
+                    }
+                    throw t;
+                } finally {
+                    try {
+                        if (!pool.unpinPage(newPageId, false)) {
+                            throw new IllegalStateException("Page " + newPageId + " lost its pin during allocation");
+                        }
+                    } catch (Throwable cleanup) {
+                        if (writeAppendBase[0] != NOT_APPENDING && tx.getLastLSN() != writeAppendBase[0]) {
+                            failStop(tx, cleanup);
+                        }
+                        rethrowUnlessSuppressed(failure, cleanup);
+                    }
                 }
             });
         } finally {

@@ -52,6 +52,16 @@ public final class PhysicalUndoHandler implements UndoRecordHandler {
         Objects.requireNonNull(undone, "undone must not be null");
         Objects.requireNonNull(publisher, "publisher must not be null");
         validateTransactionContext(tx);
+        if (undone.type() == LogRecordType.PAGE_ALLOCATE) {
+            validatePoolAndLog(undone, tx.getId().value());
+            if (undone.pageId() < 0 || undone.prevPageCount() != undone.pageId()) {
+                throw new IllegalStateException(
+                        "PAGE_ALLOCATE at LSN " + undone.lsn() + " has invalid pageId/prevPageCount: "
+                                + undone.pageId() + "/" + undone.prevPageCount()
+                );
+            }
+            return publisher.publishClr(tx, undone);
+        }
         validatePageWriteAndPool(undone, tx.getId().value());
         return undoValidatedPageWrite(undone, () -> publisher.publishClr(tx, undone));
     }
@@ -101,21 +111,10 @@ public final class PhysicalUndoHandler implements UndoRecordHandler {
         }
     }
 
-    private void validatePageWriteAndPool(LogRecord undone, Long expectedTxnId) {
-        if (undone.type() != LogRecordType.PAGE_WRITE) {
-            throw new IllegalStateException(
-                    "Physical undo does not support " + undone.type() + " at LSN " + undone.lsn());
-        }
+    private void validatePoolAndLog(LogRecord undone, Long expectedTxnId) {
         if (expectedTxnId != null && undone.txnId() != expectedTxnId) {
             throw new IllegalStateException(
                     "Record at LSN " + undone.lsn() + " does not belong to txnId " + expectedTxnId);
-        }
-        int offset = undone.offset();
-        int length = undone.beforeImage().length;
-        if (undone.pageId() < 0 || offset < 0 || length < 1 || length != undone.afterImage().length
-                || offset > Constants.PAGE_SIZE - length) {
-            throw new IllegalStateException(
-                    "Record at LSN " + undone.lsn() + " has an unsupported page, span or image length");
         }
         if (!pool.isWalEnforced()) {
             throw new IllegalStateException("Physical undo requires a WAL-enforced buffer pool");
@@ -125,6 +124,21 @@ public final class PhysicalUndoHandler implements UndoRecordHandler {
         }
         if (log.isUnusable()) {
             throw new IllegalStateException("LogManager is unusable");
+        }
+    }
+
+    private void validatePageWriteAndPool(LogRecord undone, Long expectedTxnId) {
+        if (undone.type() != LogRecordType.PAGE_WRITE) {
+            throw new IllegalStateException(
+                    "Physical undo does not support " + undone.type() + " at LSN " + undone.lsn());
+        }
+        validatePoolAndLog(undone, expectedTxnId);
+        int offset = undone.offset();
+        int length = undone.beforeImage().length;
+        if (undone.pageId() < 0 || offset < 0 || length < 1 || length != undone.afterImage().length
+                || offset > Constants.PAGE_SIZE - length) {
+            throw new IllegalStateException(
+                    "Record at LSN " + undone.lsn() + " has an unsupported page, span or image length");
         }
     }
 

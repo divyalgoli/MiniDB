@@ -86,28 +86,55 @@ class PhysicalUndoFailureTest extends PhysicalUndoFixture {
 
     @ParameterizedTest
     @CsvSource({"false", "true"})
-    void pageAllocateCannotBeUndone(boolean toSavepoint) throws Exception {
+    void pageAllocateIsCompensatedWithClr(boolean toSavepoint) throws Exception {
         Transaction tx = beginWithLock();
         long savepoint = tx.getLastLSN();
         long allocate = manager.logPageAllocate(tx, 50, 50);
         write(tx, pageId, 0, 4, 1);
 
-        assertThrows(IllegalStateException.class, () -> {
-            if (toSavepoint) {
-                manager.rollbackTo(tx, savepoint);
-            } else {
-                manager.rollback(tx);
-            }
-        });
+        if (toSavepoint) {
+            manager.rollbackTo(tx, savepoint);
+        } else {
+            manager.rollback(tx);
+        }
 
-        // The newer write is compensated; nothing is published for the allocation.
         List<LogRecord> clrs = clrs();
-        assertEquals(1, clrs.size());
-        assertEquals(allocate, clrs.getFirst().undoNextLSN());
-        assertEquals(pageId, clrs.getFirst().pageId());
+        assertEquals(2, clrs.size());
+        assertEquals(allocate, clrs.get(0).undoNextLSN());
+        assertEquals(pageId, clrs.get(0).pageId());
+        assertEquals(savepoint, clrs.get(1).undoNextLSN());
+        assertEquals(Constants.INVALID_PAGE_ID, clrs.get(1).pageId());
         assertEquals(!toSavepoint, records().stream().anyMatch(r -> r.type() == LogRecordType.ABORT));
-        assertFalse(records().stream().anyMatch(r -> r.type() == LogRecordType.TX_END));
-        assertFailStopped(tx);
+        assertEquals(!toSavepoint, records().stream().anyMatch(r -> r.type() == LogRecordType.TX_END));
+        assertArrayEquals(new byte[Constants.PAGE_SIZE], image(pageId));
+        assertFalse(manager.isFailStop());
+        if (toSavepoint) {
+            assertEquals(TransactionState.ACTIVE, tx.getState());
+            manager.commit(tx);
+        } else {
+            assertEquals(TransactionState.ABORTED, tx.getState());
+        }
+    }
+
+    @Test
+    void foreignOrMismatchedPageAllocateIsRefusedByHandler() throws Exception {
+        Transaction tx = beginWithLock();
+        long foreignLsn = log.appendPageAllocate(999L, log.appendBegin(999L), 0, 0);
+        LogRecord foreignAlloc = log.readRecord(foreignLsn);
+        PhysicalUndoHandler handler = new PhysicalUndoHandler(pool, log);
+        ClrPublisher publisher = (targetTx, undone) -> {
+            throw new AssertionError("CLR must not be published");
+        };
+
+        assertRefused(handler, tx, foreignAlloc, publisher, "does not belong");
+
+        long ownLsn = manager.logPageAllocate(tx, 0, 0);
+        LogRecord ownAlloc = log.readRecord(ownLsn);
+        try (LogManager otherLog = LogManager.open(tempDir.resolve("other_alloc.wal"))) {
+            assertRefused(new PhysicalUndoHandler(pool, otherLog), tx, ownAlloc, publisher, "share one LogManager");
+        }
+        manager.rollback(tx);
+        assertEquals(TransactionState.ABORTED, tx.getState());
     }
 
     @Test

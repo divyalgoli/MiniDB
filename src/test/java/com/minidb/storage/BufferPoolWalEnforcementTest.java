@@ -391,6 +391,11 @@ class BufferPoolWalEnforcementTest {
         boolean failForce;
 
         @Override
+        public int getPageCount() {
+            return dm.getPageCount();
+        }
+
+        @Override
         public int allocatePage() throws IOException {
             return dm.allocatePage();
         }

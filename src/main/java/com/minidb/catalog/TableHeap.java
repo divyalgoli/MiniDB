@@ -6,6 +6,15 @@ import com.minidb.common.RID;
 import com.minidb.storage.BufferPoolManager;
 import com.minidb.storage.Page;
 import com.minidb.storage.SlottedPage;
+import com.minidb.tx.AllocationResult;
+import com.minidb.tx.DirectTxPolicy;
+import com.minidb.tx.LockMode;
+import com.minidb.tx.LockResource;
+import com.minidb.tx.Transaction;
+import com.minidb.tx.TransactionManager;
+import com.minidb.tx.TransactionState;
+import com.minidb.tx.TxPageMutator;
+import com.minidb.tx.TxRuntime;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -34,6 +43,9 @@ public final class TableHeap implements Iterable<TableRecord> {
     private final PageOwnership pageRegistry;
     private final Set<Integer> ownedPageIds;
     private final ReentrantLock tableLock = new ReentrantLock();
+    private final TxRuntime txRuntime;
+    private final LockResource lockResource;
+    private final DirectTxPolicy txPolicy;
 
     private int lastPageId;
     private boolean unusable;
@@ -44,7 +56,10 @@ public final class TableHeap implements Iterable<TableRecord> {
             int firstPageId,
             int lastPageId,
             Set<Integer> ownedPageIds,
-            PageOwnership pageRegistry
+            PageOwnership pageRegistry,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy
     ) {
         this.bpm = bpm;
         this.schema = schema;
@@ -52,6 +67,9 @@ public final class TableHeap implements Iterable<TableRecord> {
         this.lastPageId = lastPageId;
         this.ownedPageIds = new HashSet<>(ownedPageIds);
         this.pageRegistry = pageRegistry;
+        this.txRuntime = txRuntime;
+        this.lockResource = lockResource;
+        this.txPolicy = txPolicy;
         this.unusable = false;
     }
 
@@ -60,30 +78,95 @@ public final class TableHeap implements Iterable<TableRecord> {
     }
 
     public static TableHeap create(BufferPoolManager bpm, Schema schema, PageOwnership registry) throws IOException {
+        return create(bpm, schema, registry, null, null, DirectTxPolicy.NONE, false);
+    }
+
+    public static TableHeap create(
+            BufferPoolManager bpm,
+            Schema schema,
+            PageOwnership registry,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy
+    ) throws IOException {
+        return create(bpm, schema, registry, txRuntime, lockResource, txPolicy, true);
+    }
+
+    static TableHeap create(
+            BufferPoolManager bpm,
+            Schema schema,
+            PageOwnership registry,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy,
+            boolean registerReconciler
+    ) throws IOException {
         Objects.requireNonNull(bpm, "bpm must not be null");
         Objects.requireNonNull(schema, "schema must not be null");
         Objects.requireNonNull(registry, "registry must not be null");
+        validateTxConfig(bpm, txRuntime, lockResource, txPolicy);
 
-        Page firstPage = bpm.newPage();
-        int firstPageId = firstPage.getPageId();
-        boolean claimed = false;
-        try {
-            registry.claimPage(firstPageId);
-            claimed = true;
-            firstPage.lockWrite();
+        if (txRuntime == null) {
+            Page firstPage = bpm.newPage();
+            int firstPageId = firstPage.getPageId();
+            boolean claimed = false;
             try {
-                SlottedPage.init(firstPage);
+                registry.claimPage(firstPageId);
+                claimed = true;
+                firstPage.lockWrite();
+                try {
+                    SlottedPage.init(firstPage);
+                } finally {
+                    firstPage.unlockWrite();
+                }
+                return new TableHeap(bpm, schema, firstPageId, firstPageId, Set.of(firstPageId),
+                        registry, null, null, DirectTxPolicy.NONE);
+            } catch (RuntimeException | Error ex) {
+                if (claimed) {
+                    registry.releasePage(firstPageId);
+                }
+                throw ex;
             } finally {
-                firstPage.unlockWrite();
+                bpm.unpinPage(firstPageId, false);
             }
-            return new TableHeap(bpm, schema, firstPageId, firstPageId, Set.of(firstPageId), registry);
-        } catch (RuntimeException | Error ex) {
-            if (claimed) {
-                registry.releasePage(firstPageId);
+        }
+
+        TransactionManager txManager = txRuntime.manager();
+        Transaction existing = txManager.currentTransaction().orElse(null);
+        boolean ownedTx = existing == null;
+        Transaction tx = ownedTx ? txManager.begin(false) : txManager.requireActiveTransaction();
+        long savepoint = tx.getLastLSN();
+        int[] allocatedFirstPage = {Constants.INVALID_PAGE_ID};
+        boolean[] claimed = {false};
+        try {
+            if (txManager.getLockManager().getHeldMode(tx.getId(), lockResource).orElse(null) != LockMode.EXCLUSIVE) {
+                txManager.acquireExclusiveLock(tx, lockResource);
             }
+            AllocationResult<Void> alloc = txRuntime.mutator().allocate(tx, lockResource, scratch -> {
+                SlottedPage.init(scratch);
+                return null;
+            });
+            allocatedFirstPage[0] = alloc.pageId();
+            registry.claimPage(alloc.pageId());
+            claimed[0] = true;
+
+            TableHeap heap = new TableHeap(
+                    bpm, schema, alloc.pageId(), alloc.pageId(), Set.of(alloc.pageId()),
+                    registry, txRuntime, lockResource, txPolicy
+            );
+            if (ownedTx) {
+                txManager.commit(tx);
+            }
+            if (registerReconciler) {
+                heap.registerOwnReconciler();
+            }
+            return heap;
+        } catch (IOException | RuntimeException | Error ex) {
+            if (claimed[0]) {
+                registry.releasePage(allocatedFirstPage[0]);
+            }
+            handleTxFailure(txManager, tx, ownedTx, savepoint, ex);
             throw ex;
-        } finally {
-            bpm.unpinPage(firstPageId, false);
         }
     }
 
@@ -97,9 +180,35 @@ public final class TableHeap implements Iterable<TableRecord> {
             int firstPageId,
             PageOwnership registry
     ) throws IOException {
+        return open(bpm, schema, firstPageId, registry, null, null, DirectTxPolicy.NONE, false);
+    }
+
+    public static TableHeap open(
+            BufferPoolManager bpm,
+            Schema schema,
+            int firstPageId,
+            PageOwnership registry,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy
+    ) throws IOException {
+        return open(bpm, schema, firstPageId, registry, txRuntime, lockResource, txPolicy, true);
+    }
+
+    static TableHeap open(
+            BufferPoolManager bpm,
+            Schema schema,
+            int firstPageId,
+            PageOwnership registry,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy,
+            boolean registerReconciler
+    ) throws IOException {
         Objects.requireNonNull(bpm, "bpm must not be null");
         Objects.requireNonNull(schema, "schema must not be null");
         Objects.requireNonNull(registry, "registry must not be null");
+        validateTxConfig(bpm, txRuntime, lockResource, txPolicy);
         if (firstPageId < 0) {
             throw new IllegalArgumentException("firstPageId must be >= 0, got " + firstPageId);
         }
@@ -146,7 +255,12 @@ public final class TableHeap implements Iterable<TableRecord> {
             currentPageId = nextPageId;
         }
 
-        return new TableHeap(bpm, schema, firstPageId, expectedPrev, visited, registry);
+        TableHeap heap = new TableHeap(bpm, schema, firstPageId, expectedPrev, visited,
+                registry, txRuntime, lockResource, txPolicy);
+        if (txRuntime != null && registerReconciler) {
+            heap.registerOwnReconciler();
+        }
+        return heap;
     }
 
     public Schema getSchema() {
@@ -162,22 +276,27 @@ public final class TableHeap implements Iterable<TableRecord> {
      * linking a new tail page when full.
      */
     public RID insertTuple(Tuple tuple) throws IOException {
+        byte[] serialized;
         tableLock.lock();
         try {
             ensureUsable();
             Objects.requireNonNull(tuple, "tuple must not be null");
             validateTupleSchema(tuple);
-            byte[] serialized = tuple.serialize();
+            serialized = tuple.serialize();
             if (serialized.length > MAX_TUPLE_BYTES) {
                 throw new IllegalArgumentException(
                         "Serialized tuple length " + serialized.length
                                 + " exceeds single-page limit of " + MAX_TUPLE_BYTES + " bytes"
                 );
             }
-            return insertSerializedLocked(serialized);
+            if (txRuntime == null) {
+                return insertSerializedLocked(serialized);
+            }
         } finally {
             tableLock.unlock();
         }
+
+        return runInExclusiveTx((tx, mutator) -> insertSerializedTxLocked(tx, mutator, serialized));
     }
 
     /**
@@ -214,13 +333,14 @@ public final class TableHeap implements Iterable<TableRecord> {
      * best-effort rollback of the relocated record and enters fail-stop if rollback fails.
      */
     public RID updateTuple(RID rid, Tuple newTuple) throws IOException {
+        byte[] serialized;
         tableLock.lock();
         try {
             ensureUsable();
             Objects.requireNonNull(rid, "rid must not be null");
             Objects.requireNonNull(newTuple, "newTuple must not be null");
             validateTupleSchema(newTuple);
-            byte[] serialized = newTuple.serialize();
+            serialized = newTuple.serialize();
             if (serialized.length > MAX_TUPLE_BYTES) {
                 throw new IllegalArgumentException(
                         "Serialized tuple length " + serialized.length
@@ -229,40 +349,54 @@ public final class TableHeap implements Iterable<TableRecord> {
             }
             validateOwnedRid(rid);
 
-            boolean updatedInPlace;
-            Page page = bpm.fetchPage(rid.pageId());
-            try {
-                page.lockWrite();
+            if (txRuntime == null) {
+                boolean updatedInPlace;
+                Page page = bpm.fetchPage(rid.pageId());
                 try {
-                    SlottedPage sp = SlottedPage.open(page);
-                    updatedInPlace = sp.updateRecord(rid.slotId(), serialized);
+                    page.lockWrite();
+                    try {
+                        SlottedPage sp = SlottedPage.open(page);
+                        updatedInPlace = sp.updateRecord(rid.slotId(), serialized);
+                    } finally {
+                        page.unlockWrite();
+                    }
                 } finally {
-                    page.unlockWrite();
+                    bpm.unpinPage(rid.pageId(), false);
                 }
-            } finally {
-                bpm.unpinPage(rid.pageId(), false);
-            }
 
-            if (updatedInPlace) {
-                return rid;
-            }
+                if (updatedInPlace) {
+                    return rid;
+                }
 
-            RID newRid = insertSerializedLocked(serialized);
-            try {
-                deleteRecordAt(rid);
-                return newRid;
-            } catch (IOException | RuntimeException primaryEx) {
+                RID newRid = insertSerializedLocked(serialized);
                 try {
-                    deleteRecordAt(newRid);
-                } catch (IOException | RuntimeException rollbackEx) {
-                    primaryEx.addSuppressed(rollbackEx);
-                    this.unusable = true;
+                    deleteRecordAt(rid);
+                    return newRid;
+                } catch (IOException | RuntimeException primaryEx) {
+                    try {
+                        deleteRecordAt(newRid);
+                    } catch (IOException | RuntimeException rollbackEx) {
+                        primaryEx.addSuppressed(rollbackEx);
+                        this.unusable = true;
+                    }
+                    throw primaryEx;
                 }
-                throw primaryEx;
             }
         } finally {
             tableLock.unlock();
         }
+
+        return runInExclusiveTx((tx, mutator) -> {
+            validateOwnedRid(rid);
+            boolean updatedInPlace = mutator.mutate(tx, lockResource, rid.pageId(), scratch ->
+                    SlottedPage.open(scratch).updateRecord(rid.slotId(), serialized)).value();
+            if (updatedInPlace) {
+                return rid;
+            }
+            RID newRid = insertSerializedTxLocked(tx, mutator, serialized);
+            deleteRecordAtTx(tx, mutator, rid);
+            return newRid;
+        });
     }
 
     /**
@@ -274,10 +408,17 @@ public final class TableHeap implements Iterable<TableRecord> {
             ensureUsable();
             Objects.requireNonNull(rid, "rid must not be null");
             validateOwnedRid(rid);
-            return deleteRecordAt(rid);
+            if (txRuntime == null) {
+                return deleteRecordAt(rid);
+            }
         } finally {
             tableLock.unlock();
         }
+
+        return runInExclusiveTx((tx, mutator) -> {
+            validateOwnedRid(rid);
+            return deleteRecordAtTx(tx, mutator, rid);
+        });
     }
 
     /**
@@ -314,7 +455,7 @@ public final class TableHeap implements Iterable<TableRecord> {
     public boolean isUnusable() {
         tableLock.lock();
         try {
-            return unusable;
+            return unusable || (txRuntime != null && txRuntime.manager().isFailStop());
         } finally {
             tableLock.unlock();
         }
@@ -461,6 +602,229 @@ public final class TableHeap implements Iterable<TableRecord> {
         }
     }
 
+    private boolean deleteRecordAtTx(Transaction tx, TxPageMutator mutator, RID rid) throws IOException {
+        return mutator.mutate(tx, lockResource, rid.pageId(),
+                scratch -> SlottedPage.open(scratch).deleteRecord(rid.slotId())).value();
+    }
+
+    private RID insertSerializedTxLocked(Transaction tx, TxPageMutator mutator, byte[] serialized)
+            throws IOException {
+        int currentTailId = lastPageId;
+        Optional<Integer> slot = mutator.mutate(tx, lockResource, currentTailId,
+                scratch -> SlottedPage.open(scratch).insertRecord(serialized)).value();
+        if (slot.isPresent()) {
+            return new RID(currentTailId, slot.get());
+        }
+
+        AllocationResult<Integer> alloc = mutator.allocate(tx, lockResource, scratch -> {
+            SlottedPage newSp = SlottedPage.init(scratch);
+            newSp.setPrevPageId(currentTailId);
+            return newSp.insertRecord(serialized)
+                    .orElseThrow(() -> new IllegalStateException("Fresh slotted page rejected valid tuple"));
+        });
+        int newPageId = alloc.pageId();
+        int assignedSlot = alloc.value();
+
+        pageRegistry.claimPage(newPageId);
+        this.ownedPageIds.add(newPageId);
+        try {
+            mutator.mutate(tx, lockResource, currentTailId, scratch -> {
+                SlottedPage oldSp = SlottedPage.open(scratch);
+                if (oldSp.getNextPageId() != Constants.INVALID_PAGE_ID) {
+                    throw new IllegalStateException(
+                            "Corrupted tail page " + currentTailId + ": nextPageId=" + oldSp.getNextPageId()
+                    );
+                }
+                oldSp.setNextPageId(newPageId);
+                return null;
+            });
+        } catch (IOException | RuntimeException | Error ex) {
+            this.ownedPageIds.remove(newPageId);
+            pageRegistry.releasePage(newPageId);
+            throw ex;
+        }
+
+        this.lastPageId = newPageId;
+        return new RID(newPageId, assignedSlot);
+    }
+
+    /**
+     * Reconciles {@code ownedPageIds}, {@link PageOwnership}, and {@code lastPageId} by walking the
+     * restored page chain from {@code firstPageId} after WAL rollback.
+     */
+    public void reconcileChainFromRoot() throws IOException {
+        tableLock.lock();
+        try {
+            if (unusable) {
+                return;
+            }
+            for (int pageId : ownedPageIds) {
+                if (pageId != firstPageId) {
+                    pageRegistry.releasePage(pageId);
+                }
+            }
+            Set<Integer> restoredPages = new HashSet<>();
+            int currentPageId = firstPageId;
+            int expectedPrev = Constants.INVALID_PAGE_ID;
+            while (currentPageId != Constants.INVALID_PAGE_ID) {
+                if (currentPageId < 0 || !restoredPages.add(currentPageId)) {
+                    this.unusable = true;
+                    throw new IllegalStateException(
+                            "Corrupted table page chain during rollback reconciliation at page " + currentPageId
+                    );
+                }
+                if (currentPageId != firstPageId) {
+                    pageRegistry.claimPage(currentPageId);
+                }
+                int nextPageId;
+                Page page = bpm.fetchPage(currentPageId);
+                try {
+                    page.lockRead();
+                    try {
+                        SlottedPage sp = SlottedPage.open(page);
+                        if (sp.getPrevPageId() != expectedPrev) {
+                            this.unusable = true;
+                            throw new IllegalStateException(
+                                    "Corrupted prevPageId during reconciliation on page " + currentPageId
+                                            + ": expected " + expectedPrev + ", got " + sp.getPrevPageId()
+                            );
+                        }
+                        nextPageId = sp.getNextPageId();
+                    } finally {
+                        page.unlockRead();
+                    }
+                } finally {
+                    bpm.unpinPage(currentPageId, false);
+                }
+                expectedPrev = currentPageId;
+                currentPageId = nextPageId;
+            }
+            this.ownedPageIds.clear();
+            this.ownedPageIds.addAll(restoredPages);
+            this.lastPageId = expectedPrev;
+        } catch (IOException | RuntimeException | Error ex) {
+            this.unusable = true;
+            throw ex;
+        } finally {
+            tableLock.unlock();
+        }
+    }
+
+    void releaseAllOwnedPages() {
+        tableLock.lock();
+        try {
+            for (int pageId : ownedPageIds) {
+                pageRegistry.releasePage(pageId);
+            }
+            ownedPageIds.clear();
+            this.unusable = true;
+        } finally {
+            tableLock.unlock();
+        }
+    }
+
+    @FunctionalInterface
+    private interface HeapTxWork<R> {
+        R run(Transaction tx, TxPageMutator mutator) throws IOException;
+    }
+
+    private <R> R runInExclusiveTx(HeapTxWork<R> work) throws IOException {
+        TransactionManager txManager = txRuntime.manager();
+        Transaction existing = txManager.currentTransaction().orElse(null);
+        boolean ownedTx = existing == null;
+        Transaction tx = ownedTx ? txManager.begin(false) : txManager.requireActiveTransaction();
+        long savepoint = tx.getLastLSN();
+        try {
+            if (txManager.getLockManager().getHeldMode(tx.getId(), lockResource).orElse(null) != LockMode.EXCLUSIVE) {
+                txManager.acquireExclusiveLock(tx, lockResource);
+            }
+            R result;
+            tableLock.lock();
+            try {
+                ensureUsable();
+                result = work.run(tx, txRuntime.mutator());
+            } finally {
+                tableLock.unlock();
+            }
+            if (ownedTx) {
+                txManager.commit(tx);
+            }
+            return result;
+        } catch (IOException | RuntimeException | Error ex) {
+            handleTxFailure(txManager, tx, ownedTx, savepoint, ex);
+            if (!ownedTx && txManager.isFailStop()) {
+                markUnusableOnFailStop();
+            }
+            throw ex;
+        }
+    }
+
+    private void markUnusableOnFailStop() {
+        tableLock.lock();
+        try {
+            this.unusable = true;
+        } finally {
+            tableLock.unlock();
+        }
+    }
+
+    private void registerOwnReconciler() {
+        txRuntime.manager().addRollbackReconciler((tx, full) -> {
+            if (txRuntime.manager().getLockManager().getHeldMode(tx.getId(), lockResource).orElse(null)
+                    == LockMode.EXCLUSIVE) {
+                reconcileChainFromRoot();
+            }
+        });
+    }
+
+    private static void handleTxFailure(
+            TransactionManager txManager,
+            Transaction tx,
+            boolean ownedTx,
+            long savepoint,
+            Throwable primary
+    ) {
+        if (ownedTx) {
+            if (tx.getState() == TransactionState.ACTIVE && !txManager.isFailStop()) {
+                try {
+                    txManager.rollback(tx);
+                } catch (Throwable rollbackEx) {
+                    primary.addSuppressed(rollbackEx);
+                }
+            }
+        } else if (tx.getState() == TransactionState.ACTIVE && !txManager.isFailStop() && tx.getLastLSN() > savepoint) {
+            try {
+                txManager.rollbackTo(tx, savepoint);
+            } catch (Throwable rollbackEx) {
+                primary.addSuppressed(rollbackEx);
+            }
+        }
+    }
+
+    private static void validateTxConfig(
+            BufferPoolManager bpm,
+            TxRuntime txRuntime,
+            LockResource lockResource,
+            DirectTxPolicy txPolicy
+    ) {
+        Objects.requireNonNull(txPolicy, "txPolicy must not be null");
+        if (txRuntime == null) {
+            if (txPolicy != DirectTxPolicy.NONE || lockResource != null) {
+                throw new IllegalArgumentException("lockResource/AUTO_COMMIT requires a non-null TxRuntime");
+            }
+            return;
+        }
+        if (txPolicy != DirectTxPolicy.AUTO_COMMIT) {
+            throw new IllegalArgumentException("Transactional TableHeap requires DirectTxPolicy.AUTO_COMMIT");
+        }
+        if (lockResource == null) {
+            throw new IllegalArgumentException("Transactional TableHeap requires a non-null LockResource");
+        }
+        if (!bpm.isWalEnforced() || bpm.getWalController() != txRuntime.manager().getLogManager()) {
+            throw new IllegalStateException("TableHeap TxRuntime and BufferPoolManager must share one WAL");
+        }
+    }
+
     private void validateTupleSchema(Tuple tuple) {
         if (!this.schema.equals(tuple.getSchema())) {
             throw new IllegalArgumentException("Tuple schema does not match table schema");
@@ -474,7 +838,7 @@ public final class TableHeap implements Iterable<TableRecord> {
     }
 
     private void ensureUsable() {
-        if (unusable) {
+        if (unusable || (txRuntime != null && txRuntime.manager().isFailStop())) {
             throw new IllegalStateException(
                     "TableHeap is in an inconsistent fail-stop state after a failed update rollback"
             );

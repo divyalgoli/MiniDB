@@ -69,6 +69,11 @@ public final class StorageTestSupport {
         }
 
         @Override
+        public int getPageCount() {
+            return delegate.getPageCount();
+        }
+
+        @Override
         public int allocatePage() throws IOException {
             if (controller.failAllocates || consumeFailureBudget(controller.remainingSuccessfulAllocates)) {
                 throw new IOException("Simulated allocatePage failure");

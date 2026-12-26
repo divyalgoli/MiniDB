@@ -574,6 +574,11 @@ class BufferPoolManagerTest {
         }
 
         @Override
+        public int getPageCount() {
+            return delegate.getPageCount();
+        }
+
+        @Override
         public int allocatePage() throws IOException {
             return delegate.allocatePage();
         }

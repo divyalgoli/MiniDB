@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
@@ -54,7 +55,10 @@ public final class TransactionManager {
 
     private final Object healthRegistration = new Object();
     private boolean transactionsStarted; // guarded by healthRegistration
+    private int pendingBegins; // guarded by healthRegistration
+    private boolean closing; // guarded by healthRegistration
     private volatile BooleanSupplier storageHealth; // null if no page storage is registered
+    private final CopyOnWriteArrayList<RollbackReconciler> rollbackReconcilers = new CopyOnWriteArrayList<>();
 
     public TransactionManager(LogManager logManager, LockManager lockManager) {
         this(logManager, lockManager, 1L, null);
@@ -107,35 +111,98 @@ public final class TransactionManager {
         }
     }
 
+    /**
+     * Registers a callback invoked after WAL rollback completes and before Strict 2PL locks are
+     * released on a full rollback.
+     */
+    public void addRollbackReconciler(RollbackReconciler reconciler) {
+        rollbackReconcilers.add(Objects.requireNonNull(reconciler, "reconciler must not be null"));
+    }
+
+    /**
+     * Begins shutdown gating under {@code healthRegistration}, rejecting new {@link #begin} calls.
+     *
+     * @return {@code true} if the manager is already in fail-stop state
+     * @throws IllegalStateException if healthy transactions are active or beginning
+     */
+    public boolean beginShutdown() {
+        synchronized (healthRegistration) {
+            if (closing) {
+                return this.failStop;
+            }
+            if (!this.failStop && (pendingBegins > 0 || !activeTransactions.isEmpty())) {
+                throw new IllegalStateException(
+                        "Cannot shut down while active or starting transactions exist (pending="
+                                + pendingBegins + ", active=" + activeTransactions.size() + ")"
+                );
+            }
+            this.closing = true;
+            return this.failStop;
+        }
+    }
+
+    /** Reverts {@link #beginShutdown()} if a retryable close check failed while healthy. */
+    public void cancelShutdown() {
+        synchronized (healthRegistration) {
+            if (!this.failStop) {
+                this.closing = false;
+            }
+        }
+    }
+
+    /** Forces fail-stop + closing state for teardown after an unrecoverable error. */
+    public void enterFailStopShutdown() {
+        synchronized (healthRegistration) {
+            this.failStop = true;
+            this.closing = true;
+        }
+    }
+
+    public boolean isClosing() {
+        synchronized (healthRegistration) {
+            return closing;
+        }
+    }
+
     public Transaction begin(boolean explicit) throws IOException {
         ensureOperational();
         if (currentSessionTx.get() != null) {
             throw new TransactionException("Nested transactions are not supported on the same thread");
         }
         synchronized (healthRegistration) {
+            if (closing) {
+                throw new IllegalStateException("TransactionManager is shutting down");
+            }
             transactionsStarted = true;
+            pendingBegins++;
         }
 
-        checkpointBarrier.readLock().lock();
         try {
-            ensureOperational();
-            long rawId = allocateNextTxnId();
-            TransactionId txnId = new TransactionId(rawId);
-            long beginLsn;
+            checkpointBarrier.readLock().lock();
             try {
-                beginLsn = logManager.appendBegin(rawId);
-            } catch (IOException | RuntimeException | Error ex) {
-                if (logManager.isUnusable()) {
-                    this.failStop = true;
+                ensureOperational();
+                long rawId = allocateNextTxnId();
+                TransactionId txnId = new TransactionId(rawId);
+                long beginLsn;
+                try {
+                    beginLsn = logManager.appendBegin(rawId);
+                } catch (IOException | RuntimeException | Error ex) {
+                    if (logManager.isUnusable()) {
+                        this.failStop = true;
+                    }
+                    throw ex;
                 }
-                throw ex;
+                Transaction tx = new Transaction(txnId, Thread.currentThread().threadId(), explicit, beginLsn);
+                activeTransactions.put(rawId, tx);
+                currentSessionTx.set(tx);
+                return tx;
+            } finally {
+                checkpointBarrier.readLock().unlock();
             }
-            Transaction tx = new Transaction(txnId, Thread.currentThread().threadId(), explicit, beginLsn);
-            activeTransactions.put(rawId, tx);
-            currentSessionTx.set(tx);
-            return tx;
         } finally {
-            checkpointBarrier.readLock().unlock();
+            synchronized (healthRegistration) {
+                pendingBegins--;
+            }
         }
     }
 
@@ -322,8 +389,18 @@ public final class TransactionManager {
             throw ex;
         } finally {
             checkpointBarrier.readLock().unlock();
-            if (releaseLocks) {
-                lockManager.unlockAll(tx.getId());
+        }
+
+        if (releaseLocks) {
+            try {
+                runRollbackReconcilers(tx, true);
+            } catch (IOException | RuntimeException | Error ex) {
+                enterIncompleteRollbackFailStop(tx);
+                throw ex;
+            } finally {
+                if (!this.failStop) {
+                    lockManager.unlockAll(tx.getId());
+                }
             }
         }
     }
@@ -351,6 +428,7 @@ public final class TransactionManager {
             );
         }
 
+        boolean reconcileAfter = false;
         checkpointBarrier.readLock().lock();
         try {
             PreflightSummary preflight = preflightSavepointRollback(tx, savepointLSN);
@@ -365,10 +443,12 @@ public final class TransactionManager {
             if (preflight.changedPages()) {
                 requireStorage("roll back to a savepoint in", tx);
             }
+            long preUndoLastLsn = tx.getLastLSN();
             executeUndoLoop(tx, tx.getLastLSN(), false, savepointLSN);
             if (preflight.changedPages()) {
                 requireStorage("roll back to a savepoint in", tx);
             }
+            reconcileAfter = tx.getLastLSN() != preUndoLastLsn || preflight.changedPages();
         } catch (InvalidSavepointException ex) {
             // Caller supplied a non-ancestor savepoint: leave transaction ACTIVE, locks held, WAL untouched.
             throw new TransactionException(ex.getMessage(), ex);
@@ -377,6 +457,21 @@ public final class TransactionManager {
             throw ex;
         } finally {
             checkpointBarrier.readLock().unlock();
+        }
+
+        if (reconcileAfter) {
+            try {
+                runRollbackReconcilers(tx, false);
+            } catch (IOException | RuntimeException | Error ex) {
+                enterIncompleteRollbackFailStop(tx);
+                throw ex;
+            }
+        }
+    }
+
+    private void runRollbackReconcilers(Transaction tx, boolean fullRollback) throws IOException {
+        for (RollbackReconciler reconciler : rollbackReconcilers) {
+            reconciler.reconcileAfterRollback(tx, fullRollback);
         }
     }
 
