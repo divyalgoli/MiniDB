@@ -26,6 +26,12 @@ import java.util.Objects;
  */
 public final class PhysicalUndoHandler implements UndoRecordHandler {
 
+    /** Callback used by crash recovery to append a CLR without a thread-bound {@link Transaction}. */
+    @FunctionalInterface
+    interface RecoveryClrPublisher {
+        long publishClr() throws IOException;
+    }
+
     private final BufferPoolManager pool;
     private final LogManager log;
     private final TxPageMutator.ImageInstaller installer;
@@ -45,13 +51,32 @@ public final class PhysicalUndoHandler implements UndoRecordHandler {
         Objects.requireNonNull(tx, "tx must not be null");
         Objects.requireNonNull(undone, "undone must not be null");
         Objects.requireNonNull(publisher, "publisher must not be null");
-        validate(tx, undone);
+        validateTransactionContext(tx);
+        validatePageWriteAndPool(undone, tx.getId().value());
+        return undoValidatedPageWrite(undone, () -> publisher.publishClr(tx, undone));
+    }
 
+    /**
+     * Undoes a validated {@code PAGE_WRITE} record without requiring a thread-bound
+     * {@link Transaction}, publishing the CLR through {@code publisher} before installing the
+     * restored before-image. Does not support {@code PAGE_ALLOCATE}.
+     */
+    long undoPageWrite(LogRecord undone, RecoveryClrPublisher publisher) throws IOException {
+        Objects.requireNonNull(undone, "undone must not be null");
+        Objects.requireNonNull(publisher, "publisher must not be null");
+        if (undone.txnId() < 1L) {
+            throw new IllegalStateException("Record at LSN " + undone.lsn() + " has invalid txnId=" + undone.txnId());
+        }
+        validatePageWriteAndPool(undone, null);
+        return undoValidatedPageWrite(undone, publisher);
+    }
+
+    private long undoValidatedPageWrite(LogRecord undone, RecoveryClrPublisher publisher) throws IOException {
         int pageId = undone.pageId();
         Page page = pool.fetchPage(pageId);
         Throwable failure = null;
         try {
-            return undoLatched(tx, undone, publisher, page);
+            return undoLatched(undone, publisher, page);
         } catch (Throwable t) {
             failure = t;
             throw t;
@@ -66,7 +91,7 @@ public final class PhysicalUndoHandler implements UndoRecordHandler {
         }
     }
 
-    private void validate(Transaction tx, LogRecord undone) {
+    private static void validateTransactionContext(Transaction tx) {
         if (tx.getOwnerThreadId() != Thread.currentThread().threadId()) {
             throw new TransactionException("Transaction " + tx.getId() + " belongs to another thread");
         }
@@ -74,13 +99,16 @@ public final class PhysicalUndoHandler implements UndoRecordHandler {
         if (state != TransactionState.ROLLING_BACK && state != TransactionState.ACTIVE) {
             throw new TransactionException("Cannot undo for " + tx.getId() + " in state " + state);
         }
+    }
+
+    private void validatePageWriteAndPool(LogRecord undone, Long expectedTxnId) {
         if (undone.type() != LogRecordType.PAGE_WRITE) {
             throw new IllegalStateException(
                     "Physical undo does not support " + undone.type() + " at LSN " + undone.lsn());
         }
-        if (undone.txnId() != tx.getId().value()) {
+        if (expectedTxnId != null && undone.txnId() != expectedTxnId) {
             throw new IllegalStateException(
-                    "Record at LSN " + undone.lsn() + " does not belong to " + tx.getId());
+                    "Record at LSN " + undone.lsn() + " does not belong to txnId " + expectedTxnId);
         }
         int offset = undone.offset();
         int length = undone.beforeImage().length;
@@ -100,7 +128,7 @@ public final class PhysicalUndoHandler implements UndoRecordHandler {
         }
     }
 
-    private long undoLatched(Transaction tx, LogRecord undone, ClrPublisher publisher, Page page)
+    private long undoLatched(LogRecord undone, RecoveryClrPublisher publisher, Page page)
             throws IOException {
         page.lockWrite();
         Throwable failure = null;
@@ -122,7 +150,7 @@ public final class PhysicalUndoHandler implements UndoRecordHandler {
             byte[] restored = current.clone();
             System.arraycopy(before, 0, restored, offset, before.length);
 
-            long clrLsn = publisher.publishClr(tx, undone);
+            long clrLsn = publisher.publishClr();
             // installImage rejects an LSN that does not advance pageLSN, before changing anything.
             installer.install(page, restored, clrLsn);
             return clrLsn;
