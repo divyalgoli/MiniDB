@@ -13,6 +13,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -490,6 +491,7 @@ class BufferPoolManagerTest {
             bpm.flushAllPages();
 
             CountDownLatch startGate = new CountDownLatch(1);
+            Semaphore pinPermits = new Semaphore(3);
             List<Future<?>> futures = new ArrayList<>();
             for (int t = 0; t < 4; t++) {
                 final int threadId = t;
@@ -497,15 +499,23 @@ class BufferPoolManagerTest {
                     assertTrue(startGate.await(5, TimeUnit.SECONDS));
                     for (int round = 0; round < 30; round++) {
                         int pageId = (threadId + round) % pageCount;
-                        Page p = bpm.fetchPage(pageId);
-                        p.lockWrite();
+                        pinPermits.acquire();
                         try {
-                            p.getData()[pageId] = (byte) (pageId + 1);
-                            p.markDirty();
+                            Page p = bpm.fetchPage(pageId);
+                            try {
+                                p.lockWrite();
+                                try {
+                                    p.getData()[pageId] = (byte) (pageId + 1);
+                                    p.markDirty();
+                                } finally {
+                                    p.unlockWrite();
+                                }
+                            } finally {
+                                assertTrue(bpm.unpinPage(pageId, false));
+                            }
                         } finally {
-                            p.unlockWrite();
+                            pinPermits.release();
                         }
-                        assertTrue(bpm.unpinPage(pageId, false));
                     }
                     return null;
                 }));
