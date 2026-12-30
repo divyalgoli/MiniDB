@@ -1,94 +1,278 @@
 # MiniDB
 
-MiniDB is a relational database management system built from scratch in **Java 27** using custom binary `.db` storage, fixed 4096-byte pages, Write-Ahead Logging (`.wal`), Strict Two-Phase Locking, B+Tree indexing, and standard JDK I/O (`FileChannel` and `ByteBuffer`), accompanied by **MiniDB Studio** (JavaFX 27 desktop workbench) and an interactive CLI REPL.
+**A relational database management system built from scratch in Java 27, with a command-line interface and MiniDB Studio desktop workbench.**
 
-## Tech Stack
-- **Language:** Java 27 (`1.2.0`)
-- **GUI Framework:** JavaFX `27.0.1.1` (`org.openjfx:javafx-controls`, `javafx-maven-plugin:0.0.8`)
-- **Build Tool:** Apache Maven (`3.10.3+`)
-- **Testing:** JUnit 5 (`junit-jupiter`)
-- **Version Control:** Git
+<p align="left">
+  <a href="https://github.com/divyalgoli/MiniDB/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-2E8B57" alt="MiniDB v1.2.0"></a>
+  <img src="https://img.shields.io/badge/Java-27-orange?logo=openjdk" alt="Java 27">
+  <img src="https://img.shields.io/badge/JavaFX-27.0.1.1-2F6DB3" alt="JavaFX 27.0.1.1">
+  <img src="https://img.shields.io/badge/build-Maven-C71A36?logo=apachemaven" alt="Maven">
+</p>
 
-## Implemented Architecture (Phases 1–6)
+MiniDB is an educational, embedded relational database project. It includes a custom page-based storage engine, a SQL execution pipeline, persistent B+Tree indexes, transactions, Write-Ahead Logging (WAL), crash recovery, a CLI REPL, and **MiniDB Studio**, a JavaFX desktop interface for browsing databases and running SQL.
 
-### Storage Engine (`com.minidb.storage`, `com.minidb.common`)
-- **Fixed-Size Page Storage (`DiskManager`):** `4096`-byte aligned page allocation, positional I/O, `force(true)`, exclusive file locking, and incomplete-tail handling.
-- **Buffer Pool & Slotted Pages (`BufferPoolManager`, `Page`, `LruReplacer`, `SlottedPage`):** Strict WAL-enforced dirty-page flushing (`walController`), `Page.markDirty()` under write-latch ownership enforcement, LRU frame eviction with victim preservation on read failure, and 16-byte slotted-page headers with 8-byte slots and canonical tombstones (`offset = 0`, `length = -1`).
+> **Latest release:** [MiniDB Studio 1.2.0](https://github.com/divyalgoli/MiniDB/releases/tag/v1.2.0)
+> **Quick start:** [MiniDB Studio User Guide](docs/MiniDB_Studio_1.2.0_Quick_Start_Guide.pdf)
 
-### Catalog, Tuples & Heap Storage (`com.minidb.catalog`)
-- **Types & Records:** `DataType` with permanent binary codes (`INT`, `BIGINT`, `DOUBLE`, `BOOLEAN`, `VARCHAR`), `Value`, `Column`, `Schema`, strict `Utf8Codec`, null bitmaps, and `Tuple` serialization up to `4072` bytes per slotted-page record.
-- **TableHeap & Persistent Catalog:** Doubly-linked `TableHeap` and `TableIterator` with Strict 2PL `[S]`/`[X]` isolation, `PageOwnershipRegistry` global page ownership tracking, and Page `0` + `catalogHeap` metadata persistence (`Catalog`).
+---
 
-### B+Tree Indexing & Query Optimizer (`com.minidb.index`, `com.minidb.planner`)
-- **Transactional B+Tree (`BPlusTree`, `LeafPage`, `InternalPage`):** Single-pin traversal supporting `poolSize >= 1`, static logical root swapping, byte-aware splits/merges/redistribution, `IndexKey`/`IndexEntry`/`IndexRange` bounds, per-tree `ReentrantReadWriteLock`, and savepoint-aware LSN page-ownership reconciliation.
-- **Index Coordination (`IndexManager`) & Optimizer:** Phase-tracked `CREATE INDEX` with provisional visibility for the creating transaction, atomic multi-index DML hooks (`onInsert`, `onUpdate`, `onDelete`), conservative table-inconsistency fail-stop handling, and rule-based `Optimizer` converting eligible predicates into `IndexScanPlan`.
+## MiniDB Studio
 
-### SQL Frontend, Execution & CLI REPL (`com.minidb.sql`, `com.minidb.planner`, `com.minidb.execution`, `com.minidb.cli`)
-- **Supported SQL:**
-  - **DDL:** `CREATE TABLE`, `CREATE INDEX`
-  - **DML & Queries:** `INSERT INTO`, `SELECT` (`*` or expressions, `WHERE`), `UPDATE`, `DELETE`
-  - **Transactions & Savepoints:** `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT <name>`, `ROLLBACK TO SAVEPOINT <name>`, `RELEASE SAVEPOINT <name>`
-- **Execution Engine & Database Lifecycle:** Volcano `Operator` pipeline (`SeqScanOperator`, `IndexScanOperator`, `FilterOperator`, `ProjectOperator`), checked integer arithmetic and 3-valued logic (`ExpressionEvaluator`), `Database.open()` running WAL crash recovery before opening `Catalog`/`IndexManager`, retryable & fail-stop-aware `Database.close()`, and interactive `Repl` + `Main`.
+MiniDB Studio provides a graphical workbench for opening local `.db` files, inspecting their structure, writing SQL, and viewing query results.
 
-### Transactions, WAL & Crash Recovery (`com.minidb.tx`)
-- **Strict Two-Phase Locking (`LockManager`):** Resource locks (`CATALOG` and `TABLE(tableId)`) with `SHARED`/`EXCLUSIVE` modes, upgrade priority, FIFO fresh queueing, and deterministic Wait-For Graph deadlock detection with automatic victim rollback.
-- **Write-Ahead Logging (`LogManager`, `LogRecord`, `TxPageMutator`):** Dual 40-byte WAL header slots at offsets `0` and `4096` (`8192`-byte header region), CRC32 checksums, `PAGE_ALLOCATE` forcing before disk allocation, before/after byte-diff `PAGE_WRITE` logging, and compensation log records (`CLR`).
-- **Statement Coordination & Recovery (`TxStatementCoordinator`, `PhysicalUndoHandler`, `WalAnalyzer`, `RecoveryManager`):** Automatic standalone transactions, explicit multi-statement transactions with statement-level rollback savepoints, startup `Preflight -> Analysis -> Redo -> Undo`, and commit/rollback reconciliation callbacks.
+### Database Explorer and Schema Inspector
+
+Browse tables, columns, data types, nullability, and indexes from the desktop interface.
+
+![MiniDB Studio database explorer and schema inspector](docs/screenshots/database-explorer.jpg)
+
+### SQL Worksheet and Results Grid
+
+Write and execute SQL statements, view result sets in a grid, and inspect execution status and timings.
+
+![MiniDB Studio SQL worksheet and results grid](docs/screenshots/sql-results.jpg)
+
+### Transaction status
+
+Studio shows the active transaction state and requires an explicit choice when closing or switching databases with an active transaction. It does not implicitly commit an open transaction.
+
+![MiniDB Studio active transaction status](docs/screenshots/transaction-status.jpg)
+
+### Studio features
+
+- **Database Explorer:** Browse tables, columns, and indexes.
+- **Schema Inspector:** Inspect column names, data types, nullability, and index metadata.
+- **SQL Worksheet:** Run selected SQL with `Ctrl+Enter`, or run the full editor as a script with `Ctrl+Shift+Enter`.
+- **Results Grid:** View query results in tabs, including empty result sets and SQL `NULL` values.
+- **Execution Messages:** Review query outcomes, affected-row counts, errors, and execution timings.
+- **Query History:** Review recent submitted SQL and load a previous command into the worksheet without executing it.
+- **Transaction safety:** View transaction status and choose whether to roll back or cancel when closing or switching a database with an active transaction.
+
+Query history is kept in memory for the current Studio session (up to 500 entries) and is cleared when Studio exits.
+
+---
 
 ## Requirements
-- **JDK:** Java 27 (`java -version` 27+)
-- **Maven:** Apache Maven `3.10.3+` (automatically resolves `org.openjfx:javafx-controls:27.0.1.1` and `org.openjfx:javafx-maven-plugin:0.0.8` from Maven Central)
-- **Desktop Display:** Graphical desktop session required for JavaFX (`MiniDB Studio`); headless builds/tests also support the CLI and engine suites.
 
-## Build & Test
+| Requirement | Version |
+|---|---|
+| JDK | Java 27 (the project is configured for Java release 27) |
+| Apache Maven | 3.10.3 or newer |
+| JavaFX | 27.0.1.1 (resolved by Maven) |
+| Desktop environment | Required to run MiniDB Studio |
+
+An internet connection is required the first time Maven downloads project and JavaFX dependencies. The v1.2.0 release provides source code; it does **not** include a standalone Windows `.exe` or `.msi` installer.
+
+The application was verified on Windows with JDK 27.0.1.1 and Maven 3.10.3. Other desktop operating systems have not been verified for this release.
+
+---
+
+## Get the source
+
+```bash
+git clone https://github.com/divyalgoli/MiniDB.git
+cd MiniDB
+```
+
+You can also download the source archive from the [v1.2.0 release page](https://github.com/divyalgoli/MiniDB/releases/tag/v1.2.0).
+
+## Run the test suite
+
 ```bash
 mvn clean test
 ```
 
-## Run MiniDB Studio (Desktop GUI)
+The v1.2.0 release was verified with **434 tests: 433 passed, 0 failed, 0 errors, and 1 platform-conditional skip**.
+
+## Run MiniDB Studio
+
+From the project root:
+
 ```bash
 mvn javafx:run
 ```
-`javafx-maven-plugin` launches `com.minidb.gui.StudioLauncher` with `--enable-native-access=javafx.graphics`.
 
-### MiniDB Studio Features (`com.minidb.gui`)
-- **Single-Threaded Engine Session (`DatabaseSession`):** Runs all database operations (open, switch, SQL execution, scripts, metadata inspection, rollback, close) on one dedicated worker thread to preserve Strict 2PL and thread-bound transaction affinity without blocking the JavaFX Application Thread.
-- **Database Explorer & Schema Inspector:** Browse tables, columns (`INT`, `BIGINT`, `DOUBLE`, `BOOLEAN`, `VARCHAR(n)`), nullability, and B+Tree indexes; auto-refreshes after DDL changes.
-- **SQL Worksheet:** Execute selected SQL (`Run` / `Ctrl+Enter`) as a single statement or run the full editor as a multi-statement script (`Run Script` / `Ctrl+Shift+Enter`).
-- **Results Grid & Execution Messages:** Tabbed `TableView` grids preserving SQL `NULL`, empty-row schemas, and right-aligned numeric columns; DML affected-row counts; CLI-matched error categorization (`Syntax`, `Semantic`, `Execution`, `Transaction`, `Resource`, `Storage`, `Request`, `State`); and preservation of earlier script results on later statement failures.
-- **Query History (`QueryHistoryStore`):** Bounded in-memory log (up to 500 commands); selecting an entry loads its SQL into the Worksheet without executing it, and `Clear History` asks for confirmation.
-- **Safe Transaction Lifecycle:** Displays connection, `.db` path, and active/fail-stop transaction badges in the status bar; never implicitly commits active transactions when switching, closing, or exiting.
+Maven compiles the project, resolves the JavaFX dependencies, and launches `com.minidb.gui.StudioLauncher`.
 
-## Run CLI REPL
+### Open a database in Studio
+
+1. Start Studio with `mvn javafx:run`.
+2. Choose **File → Open Database** (or use the Open Database toolbar button).
+3. Select an existing MiniDB `.db` file.
+4. Browse its tables in **Database Explorer** and select a table to inspect its schema.
+5. Enter SQL in the **SQL Worksheet** and click **Run**.
+6. View query output in **Results** and execution details in **Execution Messages**.
+
+Studio currently opens existing `.db` files. To initialize a new database file, use the CLI first (see below), then open that file in Studio.
+
+---
+
+## Create a database using the CLI
+
+The CLI can initialize a database file and execute SQL. From the project root:
+
+```bash
+mvn -q compile
+java -cp target/classes com.minidb.cli.Main students.db
+```
+
+At the `minidb>` prompt, enter SQL statements one at a time:
+
+```sql
+CREATE TABLE students (
+    id INT,
+    name VARCHAR(50),
+    marks DOUBLE
+);
+
+INSERT INTO students VALUES
+    (1, 'Aarav', 85.5),
+    (2, 'Riya', 92.0);
+
+SELECT * FROM students;
+.exit
+```
+
+After exiting the CLI, open `students.db` in MiniDB Studio.
+
+> **File-lock note:** MiniDB uses an exclusive lock for an open database file. Close a database in the CLI or another MiniDB process before opening the same file in Studio.
+
+## Run the CLI REPL
+
 ```bash
 mvn -q compile
 java -cp target/classes com.minidb.cli.Main minidb.db
 ```
 
-SQL statements end with `;` and may span several lines.
+SQL statements end with `;` and can span multiple lines. Type `.help` inside the REPL for available commands.
 
-| Command | Description |
+| CLI command | Description |
 |---|---|
-| `.tables` | List tables, sorted by name |
+| `.help` | Show grouped command help |
+| `.help <command>` | Show help for a specific command |
+| `.tables` | List tables in sorted order |
 | `.schema [table]` | Show columns and indexes for one table or all tables |
-| `.history` | List this session's statements and commands (in memory, last 500) |
-| `!n` | Run history entry `n` again |
-| `.cancel` | Discard the unfinished statement; a line that is exactly `.cancel` cancels even inside a string |
-| `.help [command]` | Show grouped help or help for one command |
-| `.exit` / `.quit` | Exit |
+| `.history` | Show recent commands from the current REPL session |
+| `!n` | Re-run history entry `n` |
+| `.cancel` | Cancel unfinished multi-line input |
+| `.exit` / `.quit` | Exit the REPL |
 
-A transaction still open at `.exit`, `.quit` or end of input is rolled back, never committed. Numeric columns are right-aligned and control characters are shown escaped (for example `\n`). Errors are labelled by kind, such as `Syntax Error:` or `Semantic Error:`.
+An open transaction is rolled back when the CLI exits or reaches end-of-input; it is never implicitly committed.
 
-## Current Supported SQL & Limitations
-- **Supported SQL:** `CREATE TABLE`, `CREATE INDEX`, `INSERT INTO`, `SELECT ... FROM ... [WHERE ...]`, `UPDATE ... SET ... [WHERE ...]`, `DELETE FROM ... [WHERE ...]`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`.
-- **SQL Limitations:** Single-table queries only (no `JOIN`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, subqueries, or aggregates); no `ALTER TABLE`, `DROP TABLE`, `DROP INDEX`, `PRIMARY KEY`, or `FOREIGN KEY` constraints.
-- **Studio Limitations:** Embedded exclusive `.db` lock allows one database file open per session; `QueryHistoryStore` is in-memory only (cleared when Studio exits); opening selects existing `.db` files on disk (create new `.db` files via CLI or tests if needed).
+---
 
-## Documentation
-- [DiskManager Technical Documentation](docs/disk-manager.md)
-- [Buffer Pool Manager Technical Documentation](docs/buffer-pool.md)
-- [Slotted Pages & RID Technical Documentation](docs/slotted-page.md)
-- [Catalog, Tuples & TableHeap Technical Documentation](docs/catalog-and-tuples.md)
-- [SQL Frontend, Planner & Execution Documentation](docs/sql-execution.md)
-- [B+Tree Indexing & Query Optimizer Documentation](docs/btree-and-optimizer.md)
-- [Transactions, WAL & Crash Recovery Documentation](docs/transactions-and-recovery.md)
+## Supported SQL
+
+MiniDB implements a deliberately limited SQL subset. The following statements are supported in v1.2.0:
+
+| Category | Supported statements |
+|---|---|
+| DDL | `CREATE TABLE`, `CREATE INDEX` |
+| Insert | `INSERT INTO ... VALUES` |
+| Query | `SELECT *` or expressions with `FROM` and optional `WHERE` |
+| Update | `UPDATE ... SET ...` with optional `WHERE` |
+| Delete | `DELETE FROM ...` with optional `WHERE` |
+| Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` |
+| Savepoints | `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` |
+
+### Current SQL limitations
+
+The following are **not supported** in v1.2.0:
+
+- `JOIN` (including `INNER JOIN` and `LEFT JOIN`)
+- `ORDER BY`, `GROUP BY`, `HAVING`, and aggregate functions such as `COUNT` or `SUM`
+- `LIMIT`, `OFFSET`, subqueries, and multi-table queries
+- `ALTER TABLE`, `DROP TABLE`, and `DROP INDEX`
+- `PRIMARY KEY` and `FOREIGN KEY` constraints
+
+MiniDB is an embedded, local database. It is not a network database server and does not provide a client/server protocol.
+
+---
+
+## Architecture
+
+MiniDB separates the user interfaces from the database engine. The CLI and Studio both use the existing Java database APIs; the GUI does not replace the engine.
+
+```text
+                 +-----------------------+
+                 |     User Interfaces   |
+                 +-----------+-----------+
+                             |
+                 +-----------+-----------+
+                 |                       |
+          +------+-------+       +-------+--------+
+          |  CLI / REPL  |       |  MiniDB Studio |
+          +------+-------+       +-------+--------+
+                 |                       |
+                 |               +-------+--------+
+                 |               | DatabaseSession|
+                 |               | single worker  |
+                 |               +-------+--------+
+                 |                       |
+                 +-----------+-----------+
+                             |
+                    +--------+--------+
+                    |  Database API   |
+                    +--------+--------+
+                             |
+          +------------------+------------------+
+          |                  |                  |
+   +------+-----+     +------+-------+    +-----+------+
+   | SQL Engine |     | Transactions |    |  Catalog & |
+   | Planner &  |     | Strict 2PL   |    | B+Tree     |
+   | Execution  |     | WAL/Recovery |    | Indexes    |
+   +------+-----+     +------+-------+    +-----+------+
+          |                  |                  |
+          +------------------+------------------+
+                             |
+                    +--------+--------+
+                    | Storage Engine  |
+                    | 4096-byte pages |
+                    | Buffer Pool     |
+                    | Disk Manager    |
+                    +-----------------+
+                             |
+                       Local .db / .wal
+```
+
+### Main components
+
+- **DiskManager:** Manages fixed-size 4096-byte pages using Java NIO `FileChannel` and `ByteBuffer`.
+- **BufferPoolManager:** Caches pages and coordinates page access and eviction.
+- **Slotted pages and TableHeap:** Store variable-length records and table data.
+- **Catalog:** Maintains table and schema metadata.
+- **B+Tree:** Provides persistent indexes.
+- **SQL frontend and execution engine:** Tokenizes, parses, plans, optimizes, and executes the supported SQL subset.
+- **Transaction manager and WAL:** Provide Strict Two-Phase Locking, logging, rollback, and crash recovery.
+- **DatabaseSession:** Serializes Studio database operations on a dedicated worker thread so thread-bound transactions remain on the same thread and database work does not block the JavaFX UI thread.
+
+---
+
+## Storage and transaction notes
+
+- Database files use fixed-size **4096-byte pages**.
+- WAL-backed recovery runs when a database is opened.
+- MiniDB uses exclusive database-file locking; do not open the same `.db` file simultaneously in multiple MiniDB sessions or processes.
+- Studio asks how to handle an active transaction when closing or switching databases. It does not silently commit it.
+- Studio Query History is session-only and is not persisted to disk.
+
+---
+
+## Project documentation
+
+- [MiniDB Studio 1.2.0 Quick Start Guide](docs/MiniDB_Studio_1.2.0_Quick_Start_Guide.pdf)
+- [Disk Manager](docs/disk-manager.md)
+- [Buffer Pool Manager](docs/buffer-pool.md)
+- [Slotted Pages and RID](docs/slotted-page.md)
+- [Catalog, Tuples, and TableHeap](docs/catalog-and-tuples.md)
+- [SQL Frontend, Planner, and Execution](docs/sql-execution.md)
+- [B+Tree Indexing and Query Optimizer](docs/btree-and-optimizer.md)
+- [Transactions, WAL, and Crash Recovery](docs/transactions-and-recovery.md)
+
+## Release
+
+- **Current version:** `1.2.0`
+- **Git tag:** [`v1.2.0`](https://github.com/divyalgoli/MiniDB/releases/tag/v1.2.0)
+- **GitHub repository:** https://github.com/divyalgoli/MiniDB
+
+For bug reports or feature requests, use [GitHub Issues](https://github.com/divyalgoli/MiniDB/issues).
