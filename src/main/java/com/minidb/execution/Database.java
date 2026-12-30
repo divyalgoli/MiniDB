@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 /**
  * High-level embedded SQL database facade wiring {@link DiskManager}, {@link BufferPoolManager},
@@ -148,14 +149,23 @@ public final class Database implements AutoCloseable {
     }
 
     public List<ExecutionResult> executeScript(String sqlScript) throws IOException {
-        ensureOpen();
-        List<Statement> statements = Parser.parseScript(sqlScript);
-        List<ExecutionResult> results = new ArrayList<>(statements.size());
-        for (Statement stmt : statements) {
-            PhysicalPlan plan = planner.plan(stmt, catalog, indexManager);
-            results.add(executionEngine.execute(plan));
-        }
+        List<ExecutionResult> results = new ArrayList<>();
+        executeScript(sqlScript, results::add);
         return results;
+    }
+
+    /**
+     * Executes a script, handing each result to {@code onResult} as soon as its statement
+     * completes, so that results of earlier statements survive a later failure. The whole
+     * script is parsed first: a syntax error executes nothing.
+     */
+    public void executeScript(String sqlScript, Consumer<? super ExecutionResult> onResult) throws IOException {
+        Objects.requireNonNull(onResult, "onResult must not be null");
+        ensureOpen();
+        for (Statement stmt : Parser.parseScript(sqlScript)) {
+            PhysicalPlan plan = planner.plan(stmt, catalog, indexManager);
+            onResult.accept(executionEngine.execute(plan));
+        }
     }
 
     public PhysicalPlan plan(String sql) {

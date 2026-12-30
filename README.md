@@ -3,7 +3,7 @@
 MiniDB is a relational database management system built from scratch in **Java 27** using custom binary `.db` storage, fixed 4096-byte pages, Write-Ahead Logging (`.wal`), Strict Two-Phase Locking, B+Tree indexing, and standard JDK I/O (`FileChannel` and `ByteBuffer`).
 
 ## Tech Stack
-- **Language:** Java 27 (`1.0.0`)
+- **Language:** Java 27 (`1.1.0`)
 - **Build Tool:** Apache Maven (`3.10.3+`)
 - **Testing:** JUnit 5 (`junit-jupiter`)
 - **Version Control:** Git
@@ -44,6 +44,20 @@ mvn clean test
 mvn -q compile
 java -cp target/classes com.minidb.cli.Main minidb.db
 ```
+
+SQL statements end with `;` and may span several lines.
+
+| Command | Description |
+|---|---|
+| `.tables` | List tables, sorted by name |
+| `.schema [table]` | Show columns and indexes for one table or all tables |
+| `.history` | List this session's statements and commands (in memory, last 500) |
+| `!n` | Run history entry `n` again |
+| `.cancel` | Discard the unfinished statement; a line that is exactly `.cancel` cancels even inside a string |
+| `.help [command]` | Show grouped help or help for one command |
+| `.exit` / `.quit` | Exit |
+
+A transaction still open at `.exit`, `.quit` or end of input is rolled back, never committed. Numeric columns are right-aligned and control characters are shown escaped (for example `\n`). Errors are labelled by kind, such as `Syntax Error:` or `Semantic Error:`.
 
 ## Documentation
 - [DiskManager Technical Documentation](docs/disk-manager.md)

@@ -51,8 +51,8 @@ class ReplTest {
         assertTrue(output.contains("Table users (id=1):"));
         assertTrue(output.contains("name VARCHAR(32) NULL"));
         assertTrue(output.contains("2 row(s) affected."));
-        assertTrue(output.contains("| 1  | a;b  |"));
-        assertTrue(output.contains("| 2  | NULL |"));
+        assertTrue(output.contains("|  1 | a;b  |"));
+        assertTrue(output.contains("|  2 | NULL |"));
         assertTrue(output.contains("(2 row(s))"));
         assertTrue(output.contains("Error: Unknown table: nonexistent_table"));
         assertTrue(output.contains("Unknown command: .unknown"));
