@@ -1,9 +1,10 @@
 # MiniDB
 
-MiniDB is a relational database management system built from scratch in **Java 27** using custom binary `.db` storage, fixed 4096-byte pages, Write-Ahead Logging (`.wal`), Strict Two-Phase Locking, B+Tree indexing, and standard JDK I/O (`FileChannel` and `ByteBuffer`).
+MiniDB is a relational database management system built from scratch in **Java 27** using custom binary `.db` storage, fixed 4096-byte pages, Write-Ahead Logging (`.wal`), Strict Two-Phase Locking, B+Tree indexing, and standard JDK I/O (`FileChannel` and `ByteBuffer`), accompanied by **MiniDB Studio** (JavaFX 27 desktop workbench) and an interactive CLI REPL.
 
 ## Tech Stack
-- **Language:** Java 27 (`1.1.0`)
+- **Language:** Java 27 (`1.2.0`)
+- **GUI Framework:** JavaFX `27.0.1.1` (`org.openjfx:javafx-controls`, `javafx-maven-plugin:0.0.8`)
 - **Build Tool:** Apache Maven (`3.10.3+`)
 - **Testing:** JUnit 5 (`junit-jupiter`)
 - **Version Control:** Git
@@ -34,10 +35,29 @@ MiniDB is a relational database management system built from scratch in **Java 2
 - **Write-Ahead Logging (`LogManager`, `LogRecord`, `TxPageMutator`):** Dual 40-byte WAL header slots at offsets `0` and `4096` (`8192`-byte header region), CRC32 checksums, `PAGE_ALLOCATE` forcing before disk allocation, before/after byte-diff `PAGE_WRITE` logging, and compensation log records (`CLR`).
 - **Statement Coordination & Recovery (`TxStatementCoordinator`, `PhysicalUndoHandler`, `WalAnalyzer`, `RecoveryManager`):** Automatic standalone transactions, explicit multi-statement transactions with statement-level rollback savepoints, startup `Preflight -> Analysis -> Redo -> Undo`, and commit/rollback reconciliation callbacks.
 
+## Requirements
+- **JDK:** Java 27 (`java -version` 27+)
+- **Maven:** Apache Maven `3.10.3+` (automatically resolves `org.openjfx:javafx-controls:27.0.1.1` and `org.openjfx:javafx-maven-plugin:0.0.8` from Maven Central)
+- **Desktop Display:** Graphical desktop session required for JavaFX (`MiniDB Studio`); headless builds/tests also support the CLI and engine suites.
+
 ## Build & Test
 ```bash
 mvn clean test
 ```
+
+## Run MiniDB Studio (Desktop GUI)
+```bash
+mvn javafx:run
+```
+`javafx-maven-plugin` launches `com.minidb.gui.StudioLauncher` with `--enable-native-access=javafx.graphics`.
+
+### MiniDB Studio Features (`com.minidb.gui`)
+- **Single-Threaded Engine Session (`DatabaseSession`):** Runs all database operations (open, switch, SQL execution, scripts, metadata inspection, rollback, close) on one dedicated worker thread to preserve Strict 2PL and thread-bound transaction affinity without blocking the JavaFX Application Thread.
+- **Database Explorer & Schema Inspector:** Browse tables, columns (`INT`, `BIGINT`, `DOUBLE`, `BOOLEAN`, `VARCHAR(n)`), nullability, and B+Tree indexes; auto-refreshes after DDL changes.
+- **SQL Worksheet:** Execute selected SQL (`Run` / `Ctrl+Enter`) as a single statement or run the full editor as a multi-statement script (`Run Script` / `Ctrl+Shift+Enter`).
+- **Results Grid & Execution Messages:** Tabbed `TableView` grids preserving SQL `NULL`, empty-row schemas, and right-aligned numeric columns; DML affected-row counts; CLI-matched error categorization (`Syntax`, `Semantic`, `Execution`, `Transaction`, `Resource`, `Storage`, `Request`, `State`); and preservation of earlier script results on later statement failures.
+- **Query History (`QueryHistoryStore`):** Bounded in-memory log (up to 500 commands); selecting an entry loads its SQL into the Worksheet without executing it, and `Clear History` asks for confirmation.
+- **Safe Transaction Lifecycle:** Displays connection, `.db` path, and active/fail-stop transaction badges in the status bar; never implicitly commits active transactions when switching, closing, or exiting.
 
 ## Run CLI REPL
 ```bash
@@ -58,6 +78,11 @@ SQL statements end with `;` and may span several lines.
 | `.exit` / `.quit` | Exit |
 
 A transaction still open at `.exit`, `.quit` or end of input is rolled back, never committed. Numeric columns are right-aligned and control characters are shown escaped (for example `\n`). Errors are labelled by kind, such as `Syntax Error:` or `Semantic Error:`.
+
+## Current Supported SQL & Limitations
+- **Supported SQL:** `CREATE TABLE`, `CREATE INDEX`, `INSERT INTO`, `SELECT ... FROM ... [WHERE ...]`, `UPDATE ... SET ... [WHERE ...]`, `DELETE FROM ... [WHERE ...]`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`.
+- **SQL Limitations:** Single-table queries only (no `JOIN`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, subqueries, or aggregates); no `ALTER TABLE`, `DROP TABLE`, `DROP INDEX`, `PRIMARY KEY`, or `FOREIGN KEY` constraints.
+- **Studio Limitations:** Embedded exclusive `.db` lock allows one database file open per session; `QueryHistoryStore` is in-memory only (cleared when Studio exits); opening selects existing `.db` files on disk (create new `.db` files via CLI or tests if needed).
 
 ## Documentation
 - [DiskManager Technical Documentation](docs/disk-manager.md)
