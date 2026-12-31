@@ -251,6 +251,11 @@ jobs:
           # Inspect MSI properties on a temporary copy to prevent file locking.
           [xml]$pomMeta = Get-Content -Path (Join-Path $workspace "pom.xml") -Raw
           $expectedProductVersion = $pomMeta.project.version.Trim()
+          $verParts = $expectedProductVersion.Split('.')
+          if ($verParts.Count -lt 3) {
+            throw "Expected semantic version (major.minor.patch), got: $expectedProductVersion"
+          }
+          $nextUpgradeVersion = "$($verParts[0]).$($verParts[1]).$([int]$verParts[2] + 1)"
           $msiCopy = Join-Path $workRoot "inspect.msi"
           Copy-Item -Path $msi.FullName -Destination $msiCopy -Force
           $msiProps = @{}
@@ -308,8 +313,8 @@ jobs:
               Write-Output "Pre-existing msiexec processes: $($activeMsiexec | Select-Object Id, StartTime | Out-String)"
             }
 
-            $installLog = Join-Path $workRoot "install-1.2.0.log"
-            $resInstall = Invoke-BoundedProcess -FilePath "msiexec.exe" -ArgumentList @("/i", $msi.FullName, "/qn", "/norestart", "/l*v", $installLog) -TimeoutSeconds 180 -LogFile $installLog -Label "msiexec install 1.2.0"
+            $installLog = Join-Path $workRoot "install-$expectedProductVersion.log"
+            $resInstall = Invoke-BoundedProcess -FilePath "msiexec.exe" -ArgumentList @("/i", $msi.FullName, "/qn", "/norestart", "/l*v", $installLog) -TimeoutSeconds 180 -LogFile $installLog -Label "msiexec install $expectedProductVersion"
             if ($resInstall.ExitCode -ne 0) {
               Get-Content $installLog -Tail 50 -ErrorAction SilentlyContinue
               throw "MSI install failed with exit code $($resInstall.ExitCode): $($resInstall.Output)"
@@ -380,17 +385,17 @@ jobs:
             $studioProc.Dispose()
             $studioProc = $null
 
-            # Verify upgrade continuity using an ephemeral 1.2.1 MSI built in RUNNER_TEMP (not uploaded).
+            # Verify upgrade continuity using an ephemeral next-patch MSI built in RUNNER_TEMP (not uploaded).
             $env:JAVA_HOME = $origJavaHome
             $env:PATH = $origPath
             $jpackageExe = Join-Path $env:JAVA_HOME "bin\jpackage.exe"
             [xml]$pom = Get-Content -Path (Join-Path $workspace "pom.xml") -Raw
             $finalJar = "$($pom.project.artifactId.Trim())-$($pom.project.version.Trim()).jar"
 
-            $resUpImg = Invoke-BoundedProcess -FilePath $jpackageExe -TimeoutSeconds 180 -Label "jpackage temporary 1.2.1 app-image" -ArgumentList @(
+            $resUpImg = Invoke-BoundedProcess -FilePath $jpackageExe -TimeoutSeconds 180 -Label "jpackage temporary $nextUpgradeVersion app-image" -ArgumentList @(
               "--type", "app-image",
               "--name", "MiniDB Studio",
-              "--app-version", "1.2.1",
+              "--app-version", $nextUpgradeVersion,
               "--vendor", $props["VENDOR"],
               "--description", "MiniDB Studio Desktop Workbench and CLI",
               "--icon", (Join-Path $workspace "packaging\icons\minidb.ico"),
@@ -403,13 +408,13 @@ jobs:
               "--add-launcher", "minidb-cli=$(Join-Path $workspace 'packaging\launchers\cli.properties')",
               "--dest", $upgradeImgDest
             )
-            if ($resUpImg.ExitCode -ne 0) { throw "jpackage temporary 1.2.1 app-image failed: $($resUpImg.Output)" }
+            if ($resUpImg.ExitCode -ne 0) { throw "jpackage temporary $nextUpgradeVersion app-image failed: $($resUpImg.Output)" }
 
-            $resUpMsi = Invoke-BoundedProcess -FilePath $jpackageExe -TimeoutSeconds 180 -Label "jpackage temporary 1.2.1 msi" -ArgumentList @(
+            $resUpMsi = Invoke-BoundedProcess -FilePath $jpackageExe -TimeoutSeconds 180 -Label "jpackage temporary $nextUpgradeVersion msi" -ArgumentList @(
               "--type", "msi",
               "--app-image", (Join-Path $upgradeImgDest "MiniDB Studio"),
               "--name", "MiniDB Studio",
-              "--app-version", "1.2.1",
+              "--app-version", $nextUpgradeVersion,
               "--vendor", $props["VENDOR"],
               "--description", "MiniDB Studio Desktop Workbench and CLI",
               "--copyright", $props["COPYRIGHT"],
@@ -422,28 +427,29 @@ jobs:
               "--win-upgrade-uuid", $props["WIN_UPGRADE_UUID"],
               "--dest", $upgradeMsiDest
             )
-            if ($resUpMsi.ExitCode -ne 0) { throw "jpackage temporary 1.2.1 msi failed: $($resUpMsi.Output)" }
+            if ($resUpMsi.ExitCode -ne 0) { throw "jpackage temporary $nextUpgradeVersion msi failed: $($resUpMsi.Output)" }
 
             $upgradeMsi = Get-ChildItem -Path $upgradeMsiDest -Filter "*.msi" | Select-Object -First 1
-            if (-not $upgradeMsi) { throw "Temporary 1.2.1 MSI not found in $upgradeMsiDest" }
-            $upgradeLog = Join-Path $workRoot "upgrade-1.2.1.log"
-            $resUpgrade = Invoke-BoundedProcess -FilePath "msiexec.exe" -ArgumentList @("/i", $upgradeMsi.FullName, "/qn", "/norestart", "/l*v", $upgradeLog) -TimeoutSeconds 180 -LogFile $upgradeLog -Label "msiexec upgrade 1.2.1"
+            if (-not $upgradeMsi) { throw "Temporary $nextUpgradeVersion MSI not found in $upgradeMsiDest" }
+            $upgradeLog = Join-Path $workRoot "upgrade-$nextUpgradeVersion.log"
+            $resUpgrade = Invoke-BoundedProcess -FilePath "msiexec.exe" -ArgumentList @("/i", $upgradeMsi.FullName, "/qn", "/norestart", "/l*v", $upgradeLog) -TimeoutSeconds 180 -LogFile $upgradeLog -Label "msiexec upgrade $nextUpgradeVersion"
             if ($resUpgrade.ExitCode -ne 0) {
               Get-Content $upgradeLog -Tail 50 -ErrorAction SilentlyContinue
               throw "MSI upgrade install failed with exit code $($resUpgrade.ExitCode): $($resUpgrade.Output)"
             }
 
-            $entries121 = @(Get-MiniDbUninstallEntries)
-            if ($entries121.Count -ne 1 -or $entries121[0].DisplayVersion -ne "1.2.1") {
-              throw "Expected 1 upgraded MiniDB Studio entry at version 1.2.1, found: $($entries121 | Out-String)"
+            $entriesUpgraded = @(Get-MiniDbUninstallEntries)
+            if ($entriesUpgraded.Count -ne 1 -or $entriesUpgraded[0].DisplayVersion -ne $nextUpgradeVersion) {
+              throw "Expected 1 upgraded MiniDB Studio entry at version $nextUpgradeVersion, found: $($entriesUpgraded | Out-String)"
             }
             $cfgPath = Join-Path $installDir "app\MiniDB Studio.cfg"
             if (-not (Test-Path $cfgPath)) {
               throw "Upgraded config file not found: $cfgPath"
             }
             $cfgContent = Get-Content -Path $cfgPath -Raw
-            if ($cfgContent -notmatch "(?m)^java-options=-Djpackage\.app-version=1\.2\.1\r?$") {
-              throw "Upgraded MiniDB Studio.cfg missing expected -Djpackage.app-version=1.2.1. Contents:`n$cfgContent"
+            $escapedUpgradeVer = [regex]::Escape($nextUpgradeVersion)
+            if ($cfgContent -notmatch "(?m)^java-options=-Djpackage\.app-version=$escapedUpgradeVer\r?$") {
+              throw "Upgraded MiniDB Studio.cfg missing expected -Djpackage.app-version=$nextUpgradeVersion. Contents:`n$cfgContent"
             }
 
             $env:JAVA_HOME = ""
@@ -488,7 +494,7 @@ jobs:
             "### $($env:MATRIX_LABEL)"
             "- Installer: ``$($msi.Name)`` ($($msi.Length) bytes)"
             "- SHA-256: ``$actualHash``"
-            "- Verified MSI metadata, Start Menu & Desktop shortcuts, scrubbed CLI/Studio launch, 1.2.0 -> 1.2.1 upgrade, user DB persistence, and clean uninstall."
+            "- Verified MSI metadata, Start Menu & Desktop shortcuts, scrubbed CLI/Studio launch, $expectedProductVersion -> $nextUpgradeVersion upgrade, user DB persistence, and clean uninstall."
           } | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
         env:
           MATRIX_LABEL: ${{ matrix.label }}

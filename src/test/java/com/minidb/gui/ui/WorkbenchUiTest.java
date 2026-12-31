@@ -84,6 +84,8 @@ class WorkbenchUiTest {
             onFxThread(() -> {
                 assertEquals("Disconnected", window.getConnectionBadgeText());
                 assertEquals("TX: None", window.getTxBadgeText());
+                assertEquals("v1.2.1", window.getVersionBadgeText());
+                assertEquals("MiniDB Studio", stage.getTitle());
                 assertTrue(window.isCloseDisabled());
                 assertTrue(window.getSqlWorksheetPane().isRunDisabled());
                 assertTrue(window.getSqlWorksheetPane().isRunScriptDisabled());

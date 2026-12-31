@@ -50,6 +50,20 @@ import java.util.concurrent.CompletableFuture;
  */
 public final class MainWindow extends BorderPane {
 
+    static final String APP_VERSION = resolveAppVersion();
+
+    private static String resolveAppVersion() {
+        String jpackageVersion = System.getProperty("jpackage.app-version");
+        if (jpackageVersion != null && !jpackageVersion.isBlank()) {
+            return jpackageVersion.trim();
+        }
+        Package pkg = MainWindow.class.getPackage();
+        if (pkg != null && pkg.getImplementationVersion() != null && !pkg.getImplementationVersion().isBlank()) {
+            return pkg.getImplementationVersion().trim();
+        }
+        return "1.2.1";
+    }
+
     @FunctionalInterface
     interface ActiveTxPrompter {
         Optional<Boolean> prompt(
@@ -97,6 +111,7 @@ public final class MainWindow extends BorderPane {
     private final MenuItem viewResultsMenuItem = new MenuItem("Results");
     private final MenuItem viewMessagesMenuItem = new MenuItem("Execution Messages");
     private final MenuItem viewHistoryMenuItem = new MenuItem("Query History");
+    private final MenuItem aboutMenuItem = new MenuItem("About MiniDB Studio");
 
     private final Button newButton = new Button("New Database");
     private final Button openButton = new Button("Open Database");
@@ -110,6 +125,7 @@ public final class MainWindow extends BorderPane {
     private final Label pathStatusLabel = new Label("Path: —");
     private final Label txBadge = new Label("TX: None");
     private final Label statusMessageLabel = new Label("Ready");
+    private final Label versionBadge = new Label("v" + APP_VERSION);
 
     private CatalogSnapshot currentCatalog = CatalogSnapshot.closed();
     private File lastDirectory;
@@ -209,7 +225,10 @@ public final class MainWindow extends BorderPane {
         Menu viewMenu = new Menu("View");
         viewMenu.getItems().addAll(viewSchemaMenuItem, viewResultsMenuItem, viewMessagesMenuItem, viewHistoryMenuItem);
 
-        MenuBar menuBar = new MenuBar(fileMenu, databaseMenu, worksheetMenu, viewMenu);
+        Menu helpMenu = new Menu("Help");
+        helpMenu.getItems().add(aboutMenuItem);
+
+        MenuBar menuBar = new MenuBar(fileMenu, databaseMenu, worksheetMenu, viewMenu, helpMenu);
 
         newButton.setGraphic(StudioIcons.newDatabaseIcon());
         newButton.getStyleClass().add("toolbar-button");
@@ -292,6 +311,8 @@ public final class MainWindow extends BorderPane {
         statusBusyIndicator.setVisible(false);
         statusBusyIndicator.setManaged(false);
         statusMessageLabel.getStyleClass().add("status-segment");
+        versionBadge.getStyleClass().add("status-version");
+        versionBadge.setTooltip(new Tooltip("MiniDB Studio " + APP_VERSION));
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
@@ -305,7 +326,9 @@ public final class MainWindow extends BorderPane {
                 txBadge,
                 spacer,
                 statusBusyIndicator,
-                statusMessageLabel
+                statusMessageLabel,
+                new Separator(Orientation.VERTICAL),
+                versionBadge
         );
         statusBar.setAlignment(Pos.CENTER_LEFT);
         statusBar.getStyleClass().add("status-bar");
@@ -339,6 +362,7 @@ public final class MainWindow extends BorderPane {
         viewResultsMenuItem.setOnAction(e -> workspaceTabs.getSelectionModel().select(resultsTab));
         viewMessagesMenuItem.setOnAction(e -> workspaceTabs.getSelectionModel().select(messagesTab));
         viewHistoryMenuItem.setOnAction(e -> workspaceTabs.getSelectionModel().select(historyTab));
+        aboutMenuItem.setOnAction(e -> showAboutDialog());
 
         sqlWorksheetPane.setOnRunStatement(sql -> executeSqlAsync(sql, false));
         sqlWorksheetPane.setOnRunScript(sql -> executeSqlAsync(sql, true));
@@ -1049,6 +1073,24 @@ public final class MainWindow extends BorderPane {
 
     String getStatusMessageText() {
         return statusMessageLabel.getText();
+    }
+
+    String getVersionBadgeText() {
+        return versionBadge.getText();
+    }
+
+    private void showAboutDialog() {
+        Alert alert = new Alert(Alert.AlertType.INFORMATION);
+        alert.initOwner(ownerStage);
+        alert.setTitle("About MiniDB Studio");
+        alert.setHeaderText("MiniDB Studio " + APP_VERSION);
+        alert.setContentText(
+                "Desktop workbench and SQL REPL for MiniDB\n"
+                        + "Java " + System.getProperty("java.version") + " | JavaFX 27.0.1.1\n"
+                        + "Database and WAL format compatible with MiniDB 1.x\n"
+                        + "MIT License — Copyright (c) 2026 Divyal Goli"
+        );
+        alert.showAndWait();
     }
 
     boolean isCloseDisabled() {

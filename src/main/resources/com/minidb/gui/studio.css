@@ -262,6 +262,12 @@
     -fx-text-fill: #334155;
 }
 
+.status-version {
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #64748b;
+}
+
 .status-badge-connected {
     -fx-background-color: #dcfce7;
     -fx-border-color: #86efac;
