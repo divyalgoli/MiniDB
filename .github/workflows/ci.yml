@@ -1,0 +1,207 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64 (windows-2025)
+            os: windows-2025
+            arch: x64
+          - label: Linux x64 (ubuntu-24.04)
+            os: ubuntu-24.04
+            arch: x64
+          - label: macOS ARM64 (macos-15)
+            os: macos-15
+            arch: arm64
+          - label: macOS Intel x64 (macos-15-intel)
+            os: macos-15-intel
+            arch: x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 27 (Azul Zulu)
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '27'
+          architecture: ${{ matrix.arch }}
+          cache: maven
+
+      - name: Verify Java 27 and Maven versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          mvn -version
+          java_spec="$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java\.specification\.version/{gsub(/^[ \t]+|[ \t\r]+$/, "", $2); print $2}')"
+          if [ "$java_spec" != "27" ]; then
+            echo "Expected Java specification version 27, got: '$java_spec'" >&2
+            exit 1
+          fi
+
+      - name: Install Linux Xvfb and JavaFX runtime libraries
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            libgtk-3-0 \
+            libgl1 \
+            libglx-mesa0 \
+            libxtst6 \
+            libxrender1 \
+            libxi6
+
+      - name: Run Maven test suite (Linux Xvfb)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: xvfb-run -a mvn -B clean test
+
+      - name: Run Maven test suite
+        if: matrix.os != 'ubuntu-24.04'
+        shell: bash
+        run: mvn -B clean test
+
+      - name: Report Surefire test summary (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $reports = Get-ChildItem -Path "target/surefire-reports" -Filter "TEST-*.xml" -ErrorAction SilentlyContinue
+          if (-not $reports) {
+            Write-Error "No Surefire XML reports found in target/surefire-reports."
+            exit 1
+          }
+          $tests = 0; $failures = 0; $errors = 0; $skipped = 0
+          foreach ($file in $reports) {
+            [xml]$doc = Get-Content -Path $file.FullName -Raw
+            $ts = $doc.testsuite
+            $tests += [int]$ts.tests
+            $failures += [int]$ts.failures
+            $errors += [int]$ts.errors
+            $skipped += [int]$ts.skipped
+          }
+          $passed = $tests - $failures - $errors - $skipped
+          $summary = "Surefire Totals ($($env:MATRIX_LABEL)): total=$tests, passed=$passed, failures=$failures, errors=$errors, skipped=$skipped"
+          Write-Output $summary
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### $($env:MATRIX_LABEL)`n`n| Total | Passed | Failures | Errors | Skipped |`n|---:|---:|---:|---:|---:|`n| $tests | $passed | $failures | $errors | $skipped |"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+
+      - name: Report Surefire test summary (Unix)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          reports=(target/surefire-reports/TEST-*.xml)
+          if [ ${#reports[@]} -eq 0 ]; then
+            echo "No Surefire XML reports found in target/surefire-reports." >&2
+            exit 1
+          fi
+          read -r tests failures errors skipped < <(
+            awk '
+              /<testsuite / {
+                if (match($0, /tests="[0-9]+"/))    { s = substr($0, RSTART+7, RLENGTH-8);  t += s }
+                if (match($0, /failures="[0-9]+"/)) { s = substr($0, RSTART+10, RLENGTH-11); f += s }
+                if (match($0, /errors="[0-9]+"/))   { s = substr($0, RSTART+8, RLENGTH-9);  e += s }
+                if (match($0, /skipped="[0-9]+"/))  { s = substr($0, RSTART+9, RLENGTH-10); k += s }
+              }
+              END { printf "%d %d %d %d\n", t+0, f+0, e+0, k+0 }
+            ' "${reports[@]}"
+          )
+          passed=$((tests - failures - errors - skipped))
+          echo "Surefire Totals ($MATRIX_LABEL): total=$tests, passed=$passed, failures=$failures, errors=$errors, skipped=$skipped"
+          {
+            echo "### $MATRIX_LABEL"
+            echo ""
+            echo "| Total | Passed | Failures | Errors | Skipped |"
+            echo "|---:|---:|---:|---:|---:|"
+            echo "| $tests | $passed | $failures | $errors | $skipped |"
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+
+      - name: Upload Surefire test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: surefire-reports-${{ matrix.os }}-${{ matrix.arch }}
+          path: target/surefire-reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Run CLI smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmpDir = Join-Path $env:RUNNER_TEMP ("minidb-cli-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tmpDir | Out-Null
+          try {
+            $dbPath = Join-Path $tmpDir "smoke.db"
+            $sql = @(
+              "CREATE TABLE smoke (id INT NOT NULL, name VARCHAR(32));",
+              "INSERT INTO smoke VALUES (1, 'Alice'), (2, 'Bob');",
+              "SELECT id, name FROM smoke;",
+              ".exit"
+            ) -join "`n"
+            $output = $sql | java -cp target/classes com.minidb.cli.Main $dbPath
+            $exitCode = $LASTEXITCODE
+            $output | ForEach-Object { Write-Output $_ }
+            if ($exitCode -ne 0) {
+              throw "CLI exited with non-zero code $exitCode"
+            }
+            $joined = ($output -join "`n")
+            foreach ($expected in @("Table 'smoke' created.", "2 row(s) affected.", "Alice", "Bob", "(2 row(s))", "Bye.")) {
+              if ($joined -notmatch [regex]::Escape($expected)) {
+                throw "Expected CLI output fragment not found: $expected"
+              }
+            }
+          } finally {
+            Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+          }
+
+      - name: Run CLI smoke test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/minidb-cli-smoke.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          db_path="$tmp_dir/smoke.db"
+          output="$(
+            printf '%s\n' \
+              "CREATE TABLE smoke (id INT NOT NULL, name VARCHAR(32));" \
+              "INSERT INTO smoke VALUES (1, 'Alice'), (2, 'Bob');" \
+              "SELECT id, name FROM smoke;" \
+              ".exit" \
+            | java -cp target/classes com.minidb.cli.Main "$db_path"
+          )"
+          printf '%s\n' "$output"
+          for expected in "Table 'smoke' created." "2 row(s) affected." "Alice" "Bob" "(2 row(s))" "Bye."; do
+            if ! grep -Fq -- "$expected" <<<"$output"; then
+              echo "Expected CLI output fragment not found: $expected" >&2
+              exit 1
+            fi
+          done
