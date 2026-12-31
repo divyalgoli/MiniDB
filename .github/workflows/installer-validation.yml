@@ -438,8 +438,12 @@ jobs:
               throw "Expected 1 upgraded MiniDB Studio entry at version 1.2.1, found: $($entries121 | Out-String)"
             }
             $cfgPath = Join-Path $installDir "app\MiniDB Studio.cfg"
-            if (-not (Test-Path $cfgPath) -or ((Get-Content -Path $cfgPath -Raw) -notmatch "app\.version=1\.2\.1")) {
-              throw "Upgraded MiniDB Studio.cfg missing expected app.version=1.2.1"
+            if (-not (Test-Path $cfgPath)) {
+              throw "Upgraded config file not found: $cfgPath"
+            }
+            $cfgContent = Get-Content -Path $cfgPath -Raw
+            if ($cfgContent -notmatch "(?m)^java-options=-Djpackage\.app-version=1\.2\.1\r?$") {
+              throw "Upgraded MiniDB Studio.cfg missing expected -Djpackage.app-version=1.2.1. Contents:`n$cfgContent"
             }
 
             $env:JAVA_HOME = ""
@@ -648,6 +652,7 @@ jobs:
           dpkg-deb --field "$deb_file" Depends | grep -q "libgtk-3-0"
           dpkg-deb --contents "$deb_file" > "$work_root/deb-contents.txt"
           grep -q "MiniDB Studio.png" "$work_root/deb-contents.txt"
+          grep -q "opt/minidb-studio/share/doc/copyright" "$work_root/deb-contents.txt"
 
           sudo install -d -m 0755 /usr/share/applications /usr/share/desktop-directories
           echo "Runner XDG_DATA_DIRS=${XDG_DATA_DIRS:-<unset>}"
@@ -661,14 +666,16 @@ jobs:
           for required in \
             "/opt/minidb-studio/bin/MiniDB Studio" \
             "/opt/minidb-studio/bin/minidb-cli" \
-            "/opt/minidb-studio/LICENSE" \
-            "/opt/minidb-studio/THIRD-PARTY-NOTICES.md" \
-            "/opt/minidb-studio/lib/MiniDB Studio.png"; do
+            "/opt/minidb-studio/share/doc/copyright" \
+            "/opt/minidb-studio/lib/MiniDB Studio.png" \
+            "/opt/minidb-studio/lib/runtime/legal"; do
             if [ ! -e "$required" ]; then
               echo "Missing expected installed file: $required" >&2
               exit 1
             fi
           done
+          grep -q "MIT License" "/opt/minidb-studio/share/doc/copyright"
+          grep -q "Divyal Goli" "/opt/minidb-studio/share/doc/copyright"
 
           desktop_file="$(find /opt/minidb-studio /usr/share/applications -name '*.desktop' 2>/dev/null | head -n 1 || true)"
           if [ -z "$desktop_file" ] || [ ! -f "$desktop_file" ]; then
