@@ -334,7 +334,7 @@ public final class ExplorerPane extends BorderPane {
     private Node createEmptyPlaceholder() {
         Label title = new Label("No database connected");
         title.getStyleClass().add("placeholder-title");
-        Label hint = new Label("Open a MiniDB file (.db) to browse tables and indexes.");
+        Label hint = new Label("Create a new database or open a MiniDB file (.db) to browse tables and indexes.");
         hint.getStyleClass().add("placeholder-subtitle");
         hint.setWrapText(true);
         hint.setMaxWidth(210);

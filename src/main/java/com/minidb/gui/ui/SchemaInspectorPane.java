@@ -134,7 +134,7 @@ public final class SchemaInspectorPane extends BorderPane {
     private void showDisconnected() {
         showEmptyMessage(
                 "No Database Connected",
-                "Use File -> Open Database... (Ctrl+O) to open a MiniDB .db file and inspect its schema."
+                "Use File -> New Database... (Ctrl+N) or Open Database... (Ctrl+O) to create or open a MiniDB .db file."
         );
     }
 

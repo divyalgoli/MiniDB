@@ -1,0 +1,359 @@
+name: Packaging Validation
+
+on:
+  push:
+    branches:
+      - feature/minidb-1.2.1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pkg-val-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-app-image:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64 App Image (windows-2025)
+            os: windows-2025
+            arch: x64
+            fx_platform: windows-x64
+          - label: Linux x64 App Image (ubuntu-24.04)
+            os: ubuntu-24.04
+            arch: x64
+            fx_platform: linux-x64
+          - label: macOS ARM64 App Image (macos-15)
+            os: macos-15
+            arch: arm64
+            fx_platform: osx-aarch64
+          - label: macOS Intel x64 App Image (macos-15-intel)
+            os: macos-15-intel
+            arch: x64
+            fx_platform: osx-x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 27 (Azul Zulu)
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '27'
+          architecture: ${{ matrix.arch }}
+          cache: maven
+
+      - name: Verify Java 27, Maven, and runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a || true
+          java -version
+          mvn -version
+          java_spec="$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java\.specification\.version/{gsub(/^[ \t]+|[ \t\r]+$/, "", $2); print $2}')"
+          if [ "$java_spec" != "27" ]; then
+            echo "Expected Java specification version 27, got: '$java_spec'" >&2
+            exit 1
+          fi
+
+      - name: Install Linux Xvfb and JavaFX runtime libraries
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            libgtk-3-0 \
+            libgl1 \
+            libglx-mesa0 \
+            libxtst6 \
+            libxrender1 \
+            libxi6
+
+      - name: Run Maven test suite (Linux Xvfb)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: xvfb-run -a mvn -B clean test
+
+      - name: Run Maven test suite
+        if: matrix.os != 'ubuntu-24.04'
+        shell: bash
+        run: mvn -B clean test
+
+      - name: Build Windows portable application image
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:GITHUB_WORKSPACE\packaging\package.ps1"
+
+      - name: Build Unix portable application image
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash packaging/package.sh
+
+      - name: Verify archive checksum, report sizes, and run isolated smoke tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "target\packaging\dist"
+          $zip = Get-ChildItem -Path $distDir -Filter "*-windows-x64-app-image.zip" | Select-Object -First 1
+          if (-not $zip) { throw "Portable zip not found in $distDir" }
+          $shaFile = "$($zip.FullName).sha256"
+          if (-not (Test-Path $shaFile)) { throw "Checksum file not found: $shaFile" }
+          $expectedLine = (Get-Content -Path $shaFile -Raw).Trim()
+          $expectedHash = ($expectedLine -split '\s+')[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Path $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "Portable archive SHA-256 mismatch: expected $expectedHash, got $actualHash"
+          }
+
+          $imgDir = Join-Path $env:GITHUB_WORKSPACE "target\packaging\app-image\MiniDB Studio"
+          $imgBytes = (Get-ChildItem -Recurse -File $imgDir | Measure-Object -Property Length -Sum).Sum
+          Write-Output ("App-Image Size: {0} bytes ({1:N2} MB)" -f $imgBytes, ($imgBytes / 1MB))
+          Write-Output ("Archive Size:   {0} bytes ({1:N2} MB)" -f $zip.Length, ($zip.Length / 1MB))
+          Write-Output "Archive SHA256: $actualHash"
+
+          $workRoot = Join-Path $env:RUNNER_TEMP ("minidb-pkg-smoke-" + [guid]::NewGuid().ToString("N"))
+          $extractDir = Join-Path $workRoot "extracted"
+          $dbDir = Join-Path $workRoot "user-dbs"
+          New-Item -ItemType Directory -Force -Path $extractDir, $dbDir | Out-Null
+
+          $origJavaHome = $env:JAVA_HOME
+          $origPath = $env:PATH
+          $studioProc = $null
+          try {
+            Expand-Archive -Path $zip.FullName -DestinationPath $extractDir -Force
+            $appRoot = Join-Path $extractDir "MiniDB Studio"
+
+            $env:JAVA_HOME = ""
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+
+            $prevPref = $ErrorActionPreference
+            try {
+              $ErrorActionPreference = "Continue"
+              $bundledVer = (& "$appRoot\runtime\bin\java.exe" -version 2>&1 | Out-String).Trim()
+            } finally {
+              $ErrorActionPreference = $prevPref
+            }
+            if ($bundledVer -notmatch '"27(\.|")') {
+              throw "Bundled Java is not version 27: $bundledVer"
+            }
+            Write-Output "Bundled Java OK:`n$bundledVer"
+
+            $dbPath = Join-Path $dbDir "smoke.db"
+            $cliSql = @(
+              "CREATE TABLE smoke (id INT NOT NULL, name VARCHAR(32));",
+              "INSERT INTO smoke VALUES (1, 'isolated'), (2, 'win64');",
+              "SELECT id, name FROM smoke;",
+              ".exit"
+            ) -join "`n"
+            $cliOut = $cliSql | & "$appRoot\minidb-cli.exe" $dbPath
+            if ($LASTEXITCODE -ne 0) { throw "Bundled minidb-cli.exe exited with $LASTEXITCODE" }
+            $cliOut | ForEach-Object { Write-Output $_ }
+            $joined = ($cliOut -join "`n")
+            foreach ($expected in @("Table 'smoke' created.", "2 row(s) affected.", "isolated", "win64", "(2 row(s))", "Bye.")) {
+              if ($joined -notmatch [regex]::Escape($expected)) {
+                throw "Missing CLI output fragment: $expected"
+              }
+            }
+            if (-not (Test-Path $dbPath) -or -not (Test-Path "$dbPath.wal")) {
+              throw "Database artifacts not created at $dbPath"
+            }
+
+            $studioProc = Start-Process -FilePath "$appRoot\MiniDB Studio.exe" -WorkingDirectory $appRoot -PassThru
+            $deadline = (Get-Date).AddSeconds(25)
+            $uiProc = $null
+            while ((Get-Date) -lt $deadline) {
+              $uiProc = Get-Process -Name "MiniDB Studio" -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowTitle -eq "MiniDB Studio" -and $_.MainWindowHandle -ne 0 } |
+                Select-Object -First 1
+              if ($uiProc) { break }
+              Start-Sleep -Milliseconds 300
+            }
+            if (-not $uiProc) {
+              throw "Bundled MiniDB Studio.exe did not open main window within 25s"
+            }
+            Start-Sleep -Seconds 2
+            $uiProc.Refresh()
+            Write-Output ("Bundled Studio Window OK: Title='{0}' PID={1} Responding={2}" -f $uiProc.MainWindowTitle, $uiProc.Id, $uiProc.Responding)
+
+            Get-CimInstance Win32_Process |
+              Where-Object { $_.ProcessId -eq $studioProc.Id -or $_.ParentProcessId -eq $studioProc.Id -or $_.Name -eq "MiniDB Studio.exe" } |
+              ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 1
+
+            $strayDbs = Get-ChildItem -Recurse -File $appRoot -Include "*.db", "*.wal", "*.lock"
+            if ($strayDbs) {
+              throw "Unexpected database artifacts inside app-image: $($strayDbs.FullName -join ', ')"
+            }
+
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### $($env:MATRIX_LABEL)`n- App-Image Size: $([math]::Round($imgBytes / 1MB, 2)) MB`n- Portable Archive: ``$($zip.Name)`` ($([math]::Round($zip.Length / 1MB, 2)) MB)`n- SHA-256: ``$actualHash```n- Bundled CLI & Studio launch verified in scrubbed environment."
+          } finally {
+            $env:JAVA_HOME = $origJavaHome
+            $env:PATH = $origPath
+            Get-Process -Name "MiniDB Studio" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 500
+            Remove-Item -Recurse -Force $workRoot -ErrorAction SilentlyContinue
+          }
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+
+      - name: Verify archive checksum, report sizes, and run isolated smoke tests (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(target/packaging/dist/*-"${FX_PLATFORM}"-app-image.tar.gz)
+          if [ ${#archives[@]} -eq 0 ]; then
+            echo "Portable archive not found for ${FX_PLATFORM} in target/packaging/dist" >&2
+            exit 1
+          fi
+          archive="${archives[0]}"
+          sha_file="${archive}.sha256"
+          if [ ! -f "$sha_file" ]; then
+            echo "Checksum file not found: $sha_file" >&2
+            exit 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual_hash="$(sha256sum "$archive" | awk '{print tolower($1)}')"
+          else
+            actual_hash="$(shasum -a 256 "$archive" | awk '{print tolower($1)}')"
+          fi
+          expected_hash="$(awk '{print tolower($1)}' "$sha_file")"
+          if [ "$actual_hash" != "$expected_hash" ]; then
+            echo "Portable archive SHA-256 mismatch: expected $expected_hash, got $actual_hash" >&2
+            exit 1
+          fi
+
+          archive_bytes="$(wc -c < "$archive" | tr -d ' ')"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            img_kb="$(du -sk "target/packaging/app-image/MiniDB Studio.app" | awk '{print $1}')"
+          else
+            img_kb="$(du -sk "target/packaging/app-image/MiniDB Studio" | awk '{print $1}')"
+          fi
+          echo "App-Image Size: ${img_kb} KiB"
+          echo "Archive Size:   ${archive_bytes} bytes"
+          echo "Archive SHA256: ${actual_hash}"
+
+          work_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/minidb-pkg-smoke.XXXXXX")"
+          extract_dir="$work_root/extracted"
+          db_dir="$work_root/user-dbs"
+          mkdir -p "$extract_dir" "$db_dir"
+          studio_pid=""
+          cleanup() {
+            if [ -n "$studio_pid" ] && kill -0 "$studio_pid" 2>/dev/null; then
+              pkill -P "$studio_pid" 2>/dev/null || true
+              kill "$studio_pid" 2>/dev/null || true
+              sleep 1
+              pkill -9 -P "$studio_pid" 2>/dev/null || true
+              kill -9 "$studio_pid" 2>/dev/null || true
+            fi
+            rm -rf "$work_root"
+          }
+          trap cleanup EXIT
+
+          tar -xzf "$archive" -C "$extract_dir"
+
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            app_root="$extract_dir/MiniDB Studio.app"
+            bundled_java="$app_root/Contents/runtime/Contents/Home/bin/java"
+            cli_bin="$app_root/Contents/MacOS/minidb-cli"
+            studio_bin="$app_root/Contents/MacOS/MiniDB Studio"
+          else
+            app_root="$extract_dir/MiniDB Studio"
+            bundled_java="$app_root/lib/runtime/bin/java"
+            cli_bin="$app_root/bin/minidb-cli"
+            studio_bin="$app_root/bin/MiniDB Studio"
+          fi
+
+          # Scrub external Java/Maven/JavaFX environment variables & paths
+          unset JAVA_HOME || true
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+
+          bundled_ver="$("$bundled_java" -version 2>&1)"
+          echo "Bundled Java:"
+          printf '%s\n' "$bundled_ver"
+          if ! grep -Eq 'version "27(\.|")' <<<"$bundled_ver"; then
+            echo "Bundled Java is not version 27" >&2
+            exit 1
+          fi
+
+          db_path="$db_dir/smoke.db"
+          cli_output="$(
+            printf '%s\n' \
+              "CREATE TABLE smoke (id INT NOT NULL, name VARCHAR(32));" \
+              "INSERT INTO smoke VALUES (1, 'isolated'), (2, 'portable');" \
+              "SELECT id, name FROM smoke;" \
+              ".exit" \
+            | "$cli_bin" "$db_path"
+          )"
+          printf '%s\n' "$cli_output"
+          for expected in "Table 'smoke' created." "2 row(s) affected." "isolated" "portable" "(2 row(s))" "Bye."; do
+            if ! grep -Fq -- "$expected" <<<"$cli_output"; then
+              echo "Missing CLI output fragment: $expected" >&2
+              exit 1
+            fi
+          done
+          if [ ! -f "$db_path" ] || [ ! -f "${db_path}.wal" ]; then
+            echo "Database files not created outside app-image at $db_path" >&2
+            exit 1
+          fi
+
+          studio_log="$work_root/studio.log"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a "$studio_bin" >"$studio_log" 2>&1 &
+            studio_pid=$!
+          else
+            "$studio_bin" >"$studio_log" 2>&1 &
+            studio_pid=$!
+          fi
+
+          # Verify Studio process remains alive and responsive for 5 seconds without crashing
+          for _ in 1 2 3 4 5; do
+            sleep 1
+            if ! kill -0 "$studio_pid" 2>/dev/null; then
+              echo "Bundled MiniDB Studio exited unexpectedly. Log:" >&2
+              cat "$studio_log" >&2 || true
+              exit 1
+            fi
+          done
+          echo "Bundled Studio process stayed running cleanly for 5s (PID=$studio_pid)"
+          cat "$studio_log" || true
+
+          if find "$app_root" \( -name "*.db" -o -name "*.wal" -o -name "*.lock" \) | grep -q .; then
+            echo "Unexpected database artifacts found inside $app_root" >&2
+            exit 1
+          fi
+
+          {
+            echo "### $MATRIX_LABEL"
+            echo "- App-Image Size: ${img_kb} KiB"
+            echo "- Portable Archive: \`$(basename "$archive")\` (${archive_bytes} bytes)"
+            echo "- SHA-256: \`$actual_hash\`"
+            echo "- Bundled CLI & Studio launch verified in scrubbed environment."
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          FX_PLATFORM: ${{ matrix.fx_platform }}
+          RUNNER_OS: ${{ runner.os }}
+          MATRIX_LABEL: ${{ matrix.label }}
+
+      - name: Upload portable application-image artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-image-${{ matrix.fx_platform }}
+          path: target/packaging/dist/
+          if-no-files-found: error
+          retention-days: 14

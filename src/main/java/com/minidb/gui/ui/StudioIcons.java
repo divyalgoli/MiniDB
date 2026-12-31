@@ -62,6 +62,14 @@ final class StudioIcons {
         );
     }
 
+    static Node newDatabaseIcon() {
+        return icon(
+                "M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 14h-3v3h-2v-3H8v-2h3v-3h2v3h3v2zm-3-7V3.5L18.5 9H13z",
+                "#1d4e78",
+                13
+        );
+    }
+
     static Node openIcon() {
         return icon(
                 "M20 6h-8l-2-2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 12H4V8h16v10z",

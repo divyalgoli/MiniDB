@@ -1,0 +1,422 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - feature/minidb-1.2.1
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-2025
+            arch: x64
+            fx_platform: windows-x64
+          - label: Linux x64
+            os: ubuntu-24.04
+            arch: x64
+            fx_platform: linux-x64
+          - label: macOS ARM64
+            os: macos-15
+            arch: arm64
+            fx_platform: osx-aarch64
+          - label: macOS Intel x64
+            os: macos-15-intel
+            arch: x64
+            fx_platform: osx-x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 27 (Azul Zulu)
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '27'
+          architecture: ${{ matrix.arch }}
+          cache: maven
+
+      - name: Verify Java 27, Maven, and tag-version alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          mvn -version
+          java_spec="$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java\.specification\.version/{gsub(/^[ \t]+|[ \t\r]+$/, "", $2); print $2}')"
+          if [ "$java_spec" != "27" ]; then
+            echo "Expected Java specification version 27, got: '$java_spec'" >&2
+            exit 1
+          fi
+          pom_version="$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            expected_tag="v${pom_version}"
+            if [ "$GITHUB_REF_NAME" != "$expected_tag" ]; then
+              echo "Tag '$GITHUB_REF_NAME' does not match pom.xml version '$pom_version' (expected '$expected_tag')." >&2
+              exit 1
+            fi
+          fi
+          echo "Verified build version: $pom_version (ref=$GITHUB_REF)"
+
+      - name: Install Linux packaging and JavaFX prerequisites
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            fakeroot \
+            dpkg \
+            libgtk-3-0 \
+            libgl1 \
+            libglx-mesa0 \
+            libxtst6 \
+            libxrender1 \
+            libxi6
+
+      - name: Install WiX Toolset v5 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet tool install --global wix --version 5.0.2
+          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          $env:PATH = "$dotnetTools;$env:PATH"
+          Add-Content -Path $env:GITHUB_PATH -Value $dotnetTools
+          wix extension add --global WixToolset.Util.wixext/5.0.2
+          wix extension add --global WixToolset.UI.wixext/5.0.2
+          wix --version
+
+      - name: Run Maven test suite (Linux Xvfb)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: xvfb-run -a mvn -B clean test
+
+      - name: Run Maven test suite
+        if: matrix.os != 'ubuntu-24.04'
+        shell: bash
+        run: mvn -B clean test
+
+      - name: Build Windows portable ZIP and MSI installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:GITHUB_WORKSPACE\packaging\package.ps1" -WithInstaller
+
+      - name: Build Unix portable archive and native installer
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash packaging/package.sh --installer
+
+      - name: Verify platform outputs and SHA-256 checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          [xml]$pom = Get-Content -Path (Join-Path $env:GITHUB_WORKSPACE "pom.xml") -Raw
+          $ver = $pom.project.version.Trim()
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "target\packaging\dist"
+          $expectedFiles = @(
+            "minidb-studio-$ver-windows-x64.msi",
+            "minidb-studio-$ver-windows-x64-app-image.zip"
+          )
+          foreach ($name in $expectedFiles) {
+            $assetPath = Join-Path $distDir $name
+            $shaPath = "$assetPath.sha256"
+            if (-not (Test-Path $assetPath)) { throw "Missing expected asset: $assetPath" }
+            if (-not (Test-Path $shaPath)) { throw "Missing expected checksum: $shaPath" }
+            $expectedHash = ((Get-Content -Path $shaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+            $actualHash = (Get-FileHash -Path $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "SHA-256 mismatch for ${name}: expected $expectedHash, got $actualHash"
+            }
+            Write-Output "Verified $name ($((Get-Item $assetPath).Length) bytes): $actualHash"
+          }
+
+      - name: Verify platform outputs and SHA-256 checksums (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout)"
+          dist_dir="$GITHUB_WORKSPACE/target/packaging/dist"
+          case "$FX_PLATFORM" in
+            linux-x64)
+              expected=(
+                "minidb-studio-${ver}-linux-x64.deb"
+                "minidb-studio-${ver}-linux-x64-app-image.tar.gz"
+              )
+              ;;
+            osx-x64)
+              expected=(
+                "minidb-studio-${ver}-macos-x64-unsigned.dmg"
+                "minidb-studio-${ver}-osx-x64-app-image.tar.gz"
+              )
+              ;;
+            osx-aarch64)
+              expected=(
+                "minidb-studio-${ver}-macos-arm64-unsigned.dmg"
+                "minidb-studio-${ver}-osx-aarch64-app-image.tar.gz"
+              )
+              ;;
+            *)
+              echo "Unsupported FX_PLATFORM: $FX_PLATFORM" >&2
+              exit 1
+              ;;
+          esac
+
+          for name in "${expected[@]}"; do
+            asset="$dist_dir/$name"
+            sha_file="${asset}.sha256"
+            if [ ! -f "$asset" ] || [ ! -f "$sha_file" ]; then
+              echo "Missing expected asset or checksum for $name in $dist_dir" >&2
+              exit 1
+            fi
+            expected_hash="$(awk '{print tolower($1)}' "$sha_file")"
+            if command -v sha256sum >/dev/null 2>&1; then
+              actual_hash="$(sha256sum "$asset" | awk '{print tolower($1)}')"
+            else
+              actual_hash="$(shasum -a 256 "$asset" | awk '{print tolower($1)}')"
+            fi
+            if [ "$actual_hash" != "$expected_hash" ]; then
+              echo "SHA-256 mismatch for $name: expected $expected_hash, got $actual_hash" >&2
+              exit 1
+            fi
+            bytes="$(wc -c < "$asset" | tr -d ' ')"
+            echo "Verified $name ($bytes bytes): $actual_hash"
+          done
+        env:
+          FX_PLATFORM: ${{ matrix.fx_platform }}
+
+      - name: Upload platform release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dist-${{ matrix.fx_platform }}
+          path: target/packaging/dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-assets:
+    name: Assemble and Verify Release Bundle
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-dist-*
+          path: downloaded-dist
+          merge-multiple: true
+
+      - name: Verify completeness, generate SHA256SUMS.txt, and build release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(awk '
+            /<artifactId>minidb<\/artifactId>/ { in_root = 1 }
+            in_root && /<version>/ {
+              gsub(/.*<version>|<\/version>.*/, "", $0)
+              gsub(/^[ \t]+|[ \t\r]+$/, "", $0)
+              print $0
+              exit
+            }
+          ' pom.xml)"
+          if [ -z "$ver" ]; then
+            echo "Failed to read project version from pom.xml" >&2
+            exit 1
+          fi
+          echo "Assembling release bundle for version: $ver (event=$GITHUB_EVENT_NAME, ref=$GITHUB_REF)"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] && [ "$GITHUB_REF_NAME" != "v${ver}" ]; then
+            echo "Tag '$GITHUB_REF_NAME' does not match pom.xml version '$ver'." >&2
+            exit 1
+          fi
+
+          expected_assets=(
+            "minidb-studio-${ver}-windows-x64.msi"
+            "minidb-studio-${ver}-windows-x64-app-image.zip"
+            "minidb-studio-${ver}-linux-x64.deb"
+            "minidb-studio-${ver}-linux-x64-app-image.tar.gz"
+            "minidb-studio-${ver}-macos-x64-unsigned.dmg"
+            "minidb-studio-${ver}-osx-x64-app-image.tar.gz"
+            "minidb-studio-${ver}-macos-arm64-unsigned.dmg"
+            "minidb-studio-${ver}-osx-aarch64-app-image.tar.gz"
+          )
+
+          mkdir -p release-staging
+          for asset in "${expected_assets[@]}"; do
+            src="downloaded-dist/$asset"
+            sha_src="downloaded-dist/${asset}.sha256"
+            if [ ! -f "$src" ] || [ ! -f "$sha_src" ]; then
+              echo "Incomplete release bundle: missing $asset or ${asset}.sha256" >&2
+              exit 1
+            fi
+            expected_hash="$(awk '{print tolower($1)}' "$sha_src")"
+            actual_hash="$(sha256sum "$src" | awk '{print tolower($1)}')"
+            if [ "$actual_hash" != "$expected_hash" ]; then
+              echo "Checksum mismatch for $asset: expected $expected_hash, got $actual_hash" >&2
+              exit 1
+            fi
+            cp "$src" "release-staging/$asset"
+          done
+
+          (
+            cd release-staging
+            sha256sum "${expected_assets[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          release_label="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            release_label="v${ver} (dry-run validation)"
+          fi
+
+          cat > release-staging/RELEASE_NOTES.md <<EOF
+          # MiniDB Studio ${release_label}
+
+          Self-contained desktop workbench (MiniDB Studio) and interactive SQL CLI (\`minidb-cli\`) packages with bundled Azul Zulu Java 27 runtime and JavaFX 27.0.1.1.
+
+          ## Included Distributions
+
+          | Platform | Architecture | Native Installer | Portable App Image |
+          | --- | --- | --- | --- |
+          | Windows | x64 | \`minidb-studio-${ver}-windows-x64.msi\` | \`minidb-studio-${ver}-windows-x64-app-image.zip\` |
+          | Linux | x64 | \`minidb-studio-${ver}-linux-x64.deb\` | \`minidb-studio-${ver}-linux-x64-app-image.tar.gz\` |
+          | macOS | Apple Silicon (ARM64) | \`minidb-studio-${ver}-macos-arm64-unsigned.dmg\` | \`minidb-studio-${ver}-osx-aarch64-app-image.tar.gz\` |
+          | macOS | Intel (x64) | \`minidb-studio-${ver}-macos-x64-unsigned.dmg\` | \`minidb-studio-${ver}-osx-x64-app-image.tar.gz\` |
+
+          ## Checksums
+
+          Verify downloaded files against \`SHA256SUMS.txt\`:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+
+          ## Signing Notice
+
+          - macOS \`.dmg\` installers and app bundles are currently **unsigned** (\`-unsigned.dmg\`) and not Apple-notarized; Gatekeeper may require explicit user approval in Privacy & Security settings.
+          - Windows \`.msi\` installers are currently **unsigned**; SmartScreen may prompt before execution.
+          EOF
+
+          {
+            echo "## Release Bundle Validation (${release_label})"
+            echo "- Publish mode: $(if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "TAG PUBLISH"; else echo "VALIDATION ONLY (no release published)"; fi)"
+            echo ""
+            echo "### SHA256SUMS.txt"
+            echo '```'
+            cat release-staging/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload assembled release bundle (validation artifact)
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle
+          path: |
+            release-staging/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - build
+      - verify-assets
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v7
+        with:
+          name: release-bundle
+          path: release-staging
+
+      - name: Verify release assets before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" != "push" ] || [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing to publish outside valid v*.*.* tag-push workflow." >&2
+            exit 1
+          fi
+          ver="$(awk '
+            /<artifactId>minidb<\/artifactId>/ { in_root = 1 }
+            in_root && /<version>/ {
+              gsub(/.*<version>|<\/version>.*/, "", $0)
+              gsub(/^[ \t]+|[ \t\r]+$/, "", $0)
+              print $0
+              exit
+            }
+          ' pom.xml)"
+          if [ "$GITHUB_REF_NAME" != "v${ver}" ]; then
+            echo "Tag '$GITHUB_REF_NAME' does not match pom.xml version '$ver'." >&2
+            exit 1
+          fi
+          if [ ! -f release-staging/SHA256SUMS.txt ] || [ ! -f release-staging/RELEASE_NOTES.md ]; then
+            echo "Missing SHA256SUMS.txt or RELEASE_NOTES.md in release-staging." >&2
+            exit 1
+          fi
+          asset_count="$(wc -l < release-staging/SHA256SUMS.txt | tr -d ' ')"
+          if [ "$asset_count" -ne 8 ]; then
+            echo "Expected 8 entries in SHA256SUMS.txt, found $asset_count" >&2
+            exit 1
+          fi
+          (
+            cd release-staging
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "GitHub Release '$TAG_NAME' already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release create "$TAG_NAME" \
+            release-staging/*.msi \
+            release-staging/*.zip \
+            release-staging/*.deb \
+            release-staging/*.tar.gz \
+            release-staging/SHA256SUMS.txt \
+            --title "MiniDB Studio $TAG_NAME" \
+            --notes-file release-staging/RELEASE_NOTES.md \
+            --verify-tag

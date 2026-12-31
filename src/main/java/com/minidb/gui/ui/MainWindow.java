@@ -37,6 +37,7 @@ import javafx.stage.Stage;
 import javafx.stage.WindowEvent;
 
 import java.io.File;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
@@ -48,6 +49,20 @@ import java.util.concurrent.CompletableFuture;
  * SQL Worksheet, Schema Inspector, Results Grid, Execution Messages, Query History, and status bar.
  */
 public final class MainWindow extends BorderPane {
+
+    static final String APP_VERSION = resolveAppVersion();
+
+    private static String resolveAppVersion() {
+        String jpackageVersion = System.getProperty("jpackage.app-version");
+        if (jpackageVersion != null && !jpackageVersion.isBlank()) {
+            return jpackageVersion.trim();
+        }
+        Package pkg = MainWindow.class.getPackage();
+        if (pkg != null && pkg.getImplementationVersion() != null && !pkg.getImplementationVersion().isBlank()) {
+            return pkg.getImplementationVersion().trim();
+        }
+        return "1.2.1";
+    }
 
     @FunctionalInterface
     interface ActiveTxPrompter {
@@ -82,6 +97,7 @@ public final class MainWindow extends BorderPane {
     private final Tab messagesTab = new Tab("Execution Messages", executionMessagesPane);
     private final Tab historyTab = new Tab("Query History", queryHistoryPane);
 
+    private final MenuItem newMenuItem = new MenuItem("New Database...");
     private final MenuItem openMenuItem = new MenuItem("Open Database...");
     private final MenuItem closeMenuItem = new MenuItem("Close Database");
     private final MenuItem exitMenuItem = new MenuItem("Exit");
@@ -95,7 +111,9 @@ public final class MainWindow extends BorderPane {
     private final MenuItem viewResultsMenuItem = new MenuItem("Results");
     private final MenuItem viewMessagesMenuItem = new MenuItem("Execution Messages");
     private final MenuItem viewHistoryMenuItem = new MenuItem("Query History");
+    private final MenuItem aboutMenuItem = new MenuItem("About MiniDB Studio");
 
+    private final Button newButton = new Button("New Database");
     private final Button openButton = new Button("Open Database");
     private final Button closeButton = new Button("Close");
     private final Button refreshButton = new Button("Refresh");
@@ -107,6 +125,7 @@ public final class MainWindow extends BorderPane {
     private final Label pathStatusLabel = new Label("Path: —");
     private final Label txBadge = new Label("TX: None");
     private final Label statusMessageLabel = new Label("Ready");
+    private final Label versionBadge = new Label("v" + APP_VERSION);
 
     private CatalogSnapshot currentCatalog = CatalogSnapshot.closed();
     private File lastDirectory;
@@ -172,6 +191,7 @@ public final class MainWindow extends BorderPane {
     }
 
     private void buildTopChrome() {
+        newMenuItem.setAccelerator(new KeyCodeCombination(KeyCode.N, KeyCombination.SHORTCUT_DOWN));
         openMenuItem.setAccelerator(new KeyCodeCombination(KeyCode.O, KeyCombination.SHORTCUT_DOWN));
         closeMenuItem.setAccelerator(new KeyCodeCombination(KeyCode.W, KeyCombination.SHORTCUT_DOWN));
         refreshMenuItem.setAccelerator(new KeyCodeCombination(KeyCode.F5));
@@ -182,7 +202,13 @@ public final class MainWindow extends BorderPane {
         viewHistoryMenuItem.setAccelerator(new KeyCodeCombination(KeyCode.DIGIT4, KeyCombination.SHORTCUT_DOWN));
 
         Menu fileMenu = new Menu("File");
-        fileMenu.getItems().addAll(openMenuItem, closeMenuItem, new SeparatorMenuItem(), exitMenuItem);
+        fileMenu.getItems().addAll(
+                newMenuItem,
+                openMenuItem,
+                closeMenuItem,
+                new SeparatorMenuItem(),
+                exitMenuItem
+        );
 
         Menu databaseMenu = new Menu("Database");
         databaseMenu.getItems().addAll(refreshMenuItem, rollbackMenuItem);
@@ -199,7 +225,14 @@ public final class MainWindow extends BorderPane {
         Menu viewMenu = new Menu("View");
         viewMenu.getItems().addAll(viewSchemaMenuItem, viewResultsMenuItem, viewMessagesMenuItem, viewHistoryMenuItem);
 
-        MenuBar menuBar = new MenuBar(fileMenu, databaseMenu, worksheetMenu, viewMenu);
+        Menu helpMenu = new Menu("Help");
+        helpMenu.getItems().add(aboutMenuItem);
+
+        MenuBar menuBar = new MenuBar(fileMenu, databaseMenu, worksheetMenu, viewMenu, helpMenu);
+
+        newButton.setGraphic(StudioIcons.newDatabaseIcon());
+        newButton.getStyleClass().add("toolbar-button");
+        newButton.setTooltip(new Tooltip("Create a new MiniDB database file (Ctrl+N)"));
 
         openButton.setGraphic(StudioIcons.openIcon());
         openButton.getStyleClass().addAll("toolbar-button", "toolbar-button-primary");
@@ -224,6 +257,7 @@ public final class MainWindow extends BorderPane {
         toolbarDbChip.setTooltip(new Tooltip("Active database file"));
 
         ToolBar toolBar = new ToolBar(
+                newButton,
                 openButton,
                 closeButton,
                 new Separator(Orientation.VERTICAL),
@@ -277,6 +311,8 @@ public final class MainWindow extends BorderPane {
         statusBusyIndicator.setVisible(false);
         statusBusyIndicator.setManaged(false);
         statusMessageLabel.getStyleClass().add("status-segment");
+        versionBadge.getStyleClass().add("status-version");
+        versionBadge.setTooltip(new Tooltip("MiniDB Studio " + APP_VERSION));
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
@@ -290,7 +326,9 @@ public final class MainWindow extends BorderPane {
                 txBadge,
                 spacer,
                 statusBusyIndicator,
-                statusMessageLabel
+                statusMessageLabel,
+                new Separator(Orientation.VERTICAL),
+                versionBadge
         );
         statusBar.setAlignment(Pos.CENTER_LEFT);
         statusBar.getStyleClass().add("status-bar");
@@ -298,6 +336,9 @@ public final class MainWindow extends BorderPane {
     }
 
     private void wireEvents() {
+        newMenuItem.setOnAction(e -> requestNewDatabase());
+        newButton.setOnAction(e -> requestNewDatabase());
+
         openMenuItem.setOnAction(e -> requestOpenDatabase());
         openButton.setOnAction(e -> requestOpenDatabase());
 
@@ -321,6 +362,7 @@ public final class MainWindow extends BorderPane {
         viewResultsMenuItem.setOnAction(e -> workspaceTabs.getSelectionModel().select(resultsTab));
         viewMessagesMenuItem.setOnAction(e -> workspaceTabs.getSelectionModel().select(messagesTab));
         viewHistoryMenuItem.setOnAction(e -> workspaceTabs.getSelectionModel().select(historyTab));
+        aboutMenuItem.setOnAction(e -> showAboutDialog());
 
         sqlWorksheetPane.setOnRunStatement(sql -> executeSqlAsync(sql, false));
         sqlWorksheetPane.setOnRunScript(sql -> executeSqlAsync(sql, true));
@@ -411,19 +453,38 @@ public final class MainWindow extends BorderPane {
                 + " in " + dur;
     }
 
+    private void requestNewDatabase() {
+        if (busy || exiting) {
+            return;
+        }
+        FileChooser chooser = createDatabaseChooser("New MiniDB Database");
+        chooser.setInitialFileName("minidb_database.db");
+
+        File selected = chooser.showSaveDialog(ownerStage);
+        if (selected == null) {
+            return;
+        }
+        if (selected.getParentFile() != null && selected.getParentFile().isDirectory()) {
+            lastDirectory = selected.getParentFile();
+        }
+        Path rawPath = selected.toPath().toAbsolutePath().normalize();
+        Path targetPath = ensureDbExtension(rawPath);
+        if (Files.exists(targetPath) || sidecarExists(targetPath)) {
+            errorNotifier.showError(
+                    "Database Already Exists",
+                    "Cannot overwrite an existing database or WAL/lock file:\n" + targetPath,
+                    null
+            );
+            return;
+        }
+        createDatabaseAsync(targetPath);
+    }
+
     private void requestOpenDatabase() {
         if (busy || exiting) {
             return;
         }
-        FileChooser chooser = new FileChooser();
-        chooser.setTitle("Open MiniDB Database");
-        chooser.getExtensionFilters().addAll(
-                new FileChooser.ExtensionFilter("MiniDB Database Files (*.db)", "*.db"),
-                new FileChooser.ExtensionFilter("All Files (*.*)", "*.*")
-        );
-        if (lastDirectory != null && lastDirectory.isDirectory()) {
-            chooser.setInitialDirectory(lastDirectory);
-        }
+        FileChooser chooser = createDatabaseChooser("Open MiniDB Database");
 
         File selected = chooser.showOpenDialog(ownerStage);
         if (selected == null) {
@@ -434,7 +495,7 @@ public final class MainWindow extends BorderPane {
         }
         Path targetPath = selected.toPath().toAbsolutePath().normalize();
         if (!Files.exists(targetPath) || Files.isDirectory(targetPath)) {
-            showError(
+            errorNotifier.showError(
                     "Invalid Database File",
                     "Selected path is not an existing file:\n" + targetPath,
                     null
@@ -442,6 +503,93 @@ public final class MainWindow extends BorderPane {
             return;
         }
         openOrSwitchDatabaseAsync(targetPath);
+    }
+
+    private FileChooser createDatabaseChooser(String title) {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle(title);
+        chooser.getExtensionFilters().addAll(
+                new FileChooser.ExtensionFilter("MiniDB Database Files (*.db)", "*.db"),
+                new FileChooser.ExtensionFilter("All Files (*.*)", "*.*")
+        );
+        File initialDir = (lastDirectory != null && lastDirectory.isDirectory())
+                ? lastDirectory
+                : defaultUserDatabaseDirectory();
+        if (initialDir != null && initialDir.isDirectory()) {
+            chooser.setInitialDirectory(initialDir);
+        }
+        return chooser;
+    }
+
+    private static File defaultUserDatabaseDirectory() {
+        String userHome = System.getProperty("user.home");
+        if (userHome == null || userHome.isBlank()) {
+            return null;
+        }
+        Path home = Path.of(userHome);
+        Path docs = home.resolve("Documents");
+        if (Files.isDirectory(docs)) {
+            return docs.toFile();
+        }
+        return Files.isDirectory(home) ? home.toFile() : null;
+    }
+
+    private static Path ensureDbExtension(Path path) {
+        Path fileName = path.getFileName();
+        if (fileName == null) {
+            return path;
+        }
+        String name = fileName.toString();
+        if (!name.contains(".") && !name.isBlank()) {
+            return path.resolveSibling(name + ".db");
+        }
+        return path;
+    }
+
+    private static boolean sidecarExists(Path dbPath) {
+        Path fileName = dbPath.getFileName();
+        if (fileName == null) {
+            return false;
+        }
+        Path walPath = com.minidb.tx.LogManager.walPathForDatabase(dbPath);
+        Path lockPath = dbPath.resolveSibling(fileName + ".lock");
+        return Files.exists(walPath) || Files.exists(lockPath);
+    }
+
+    CompletableFuture<CatalogSnapshot.OpenResult> createDatabaseAsync(Path targetPath) {
+        if (busy || exiting) {
+            return CompletableFuture.completedFuture(null);
+        }
+        Objects.requireNonNull(targetPath, "targetPath must not be null");
+        Path normalized = targetPath.toAbsolutePath().normalize();
+        if (Files.exists(normalized) || sidecarExists(normalized)) {
+            FileAlreadyExistsException existsEx = new FileAlreadyExistsException(
+                    normalized.toString(),
+                    null,
+                    "Cannot overwrite an existing database, WAL, or lock file"
+            );
+            statusMessageLabel.setText("Database creation cancelled — target already exists");
+            errorNotifier.showError(
+                    "Database Already Exists",
+                    "Cannot create a new database over an existing database, WAL, or lock file:\n" + normalized,
+                    existsEx
+            );
+            return CompletableFuture.failedFuture(existsEx);
+        }
+        Path parent = normalized.getParent();
+        if (parent == null || !Files.isDirectory(parent)) {
+            IllegalArgumentException invalidDirEx = new IllegalArgumentException(
+                    "Target directory does not exist: " + parent
+            );
+            statusMessageLabel.setText("Invalid target directory");
+            errorNotifier.showError(
+                    "Invalid Database Path",
+                    "Target folder does not exist:\n" + normalized,
+                    invalidDirEx
+            );
+            return CompletableFuture.failedFuture(invalidDirEx);
+        }
+        return transitionDatabaseWithActiveTxCheck(normalized, true);
     }
 
     CompletableFuture<CatalogSnapshot.OpenResult> openOrSwitchDatabaseAsync(Path targetPath) {
@@ -453,9 +601,15 @@ public final class MainWindow extends BorderPane {
             refreshMetadata();
             return CompletableFuture.completedFuture(null);
         }
+        return transitionDatabaseWithActiveTxCheck(targetPath, false);
+    }
 
+    private CompletableFuture<CatalogSnapshot.OpenResult> transitionDatabaseWithActiveTxCheck(
+            Path targetPath,
+            boolean createNew
+    ) {
         if (!currentCatalog.databaseOpen()) {
-            return performSwitchDatabase(targetPath, false);
+            return performDatabaseTransition(targetPath, false, createNew);
         }
 
         CompletableFuture<CatalogSnapshot.OpenResult> resultFuture = new CompletableFuture<>();
@@ -463,35 +617,43 @@ public final class MainWindow extends BorderPane {
         session.getTransactionStatus().whenComplete((tx, error) -> Platform.runLater(() -> {
             if (error != null) {
                 setBusy(false, null);
-                showError("Transaction Check Failed", "Cannot inspect transaction state before switching.", error);
+                errorNotifier.showError(
+                        "Transaction Check Failed",
+                        "Cannot inspect transaction state before switching.",
+                        error
+                );
                 resultFuture.completeExceptionally(error);
                 return;
             }
             if (tx.active()) {
+                String actionLabel = createNew ? "Creating " : "Switching to ";
+                String dialogTitle = createNew ? "Create New Database" : "Switch Database";
+                String rollbackBtn = createNew ? "Rollback & Create" : "Rollback & Switch";
+                String failStopBtn = createNew ? "Close Without Commit & Create" : "Close Without Commit & Switch";
                 Optional<Boolean> rollbackChoice = activeTxPrompter.prompt(
                         tx,
-                        "Switch Database",
-                        "Rollback & Switch",
-                        "Close Without Commit & Switch",
-                        "Switching to " + StudioFormat.formatDatabaseName(targetPath)
+                        dialogTitle,
+                        rollbackBtn,
+                        failStopBtn,
+                        actionLabel + StudioFormat.formatDatabaseName(targetPath)
                                 + " will close the current database without committing."
                 );
                 if (rollbackChoice.isEmpty()) {
-                    setBusy(false, "Database switch cancelled");
+                    setBusy(false, createNew ? "Database creation cancelled" : "Database switch cancelled");
                     resultFuture.complete(null);
                     return;
                 }
-                performSwitchDatabase(targetPath, rollbackChoice.get()).whenComplete((openRes, switchErr) -> {
-                    if (switchErr != null) {
-                        resultFuture.completeExceptionally(switchErr);
+                performDatabaseTransition(targetPath, rollbackChoice.get(), createNew).whenComplete((openRes, err) -> {
+                    if (err != null) {
+                        resultFuture.completeExceptionally(err);
                     } else {
                         resultFuture.complete(openRes);
                     }
                 });
             } else {
-                performSwitchDatabase(targetPath, false).whenComplete((openRes, switchErr) -> {
-                    if (switchErr != null) {
-                        resultFuture.completeExceptionally(switchErr);
+                performDatabaseTransition(targetPath, false, createNew).whenComplete((openRes, err) -> {
+                    if (err != null) {
+                        resultFuture.completeExceptionally(err);
                     } else {
                         resultFuture.complete(openRes);
                     }
@@ -501,16 +663,21 @@ public final class MainWindow extends BorderPane {
         return resultFuture;
     }
 
-    private CompletableFuture<CatalogSnapshot.OpenResult> performSwitchDatabase(
+    private CompletableFuture<CatalogSnapshot.OpenResult> performDatabaseTransition(
             Path targetPath,
-            boolean rollbackActiveTx
+            boolean rollbackActiveTx,
+            boolean createNew
     ) {
         String name = StudioFormat.formatDatabaseName(targetPath);
-        setBusy(true, "Opening " + name + "...");
+        setBusy(true, (createNew ? "Creating " : "Opening ") + name + "...");
         CompletableFuture<CatalogSnapshot.OpenResult> resultFuture = new CompletableFuture<>();
-        session.switchDatabase(targetPath, rollbackActiveTx).whenComplete((openResult, error) -> Platform.runLater(() -> {
+        CompletableFuture<CatalogSnapshot.OpenResult> sessionCall = createNew
+                ? session.createDatabase(targetPath, rollbackActiveTx)
+                : session.switchDatabase(targetPath, rollbackActiveTx);
+
+        sessionCall.whenComplete((openResult, error) -> Platform.runLater(() -> {
             if (error != null) {
-                // Re-sync UI state in case the previous database was closed before the new open failed.
+                // Re-sync UI state in case the previous database was closed before the new open/create failed.
                 session.refreshMetadata().whenComplete((snapshot, refreshErr) -> Platform.runLater(() -> {
                     setBusy(false, null);
                     CatalogSnapshot resolved = refreshErr == null ? snapshot : CatalogSnapshot.closed();
@@ -519,8 +686,12 @@ public final class MainWindow extends BorderPane {
                         workspaceTabs.getSelectionModel().select(schemaTab);
                     }
                     applyCatalogOnFxThread(resolved);
-                    statusMessageLabel.setText("Failed to open " + name);
-                    errorNotifier.showError("Open Database Failed", "Could not open database:\n" + targetPath, error);
+                    statusMessageLabel.setText((createNew ? "Failed to create " : "Failed to open ") + name);
+                    errorNotifier.showError(
+                            createNew ? "Create Database Failed" : "Open Database Failed",
+                            (createNew ? "Could not create database:\n" : "Could not open database:\n") + targetPath,
+                            error
+                    );
                     resultFuture.completeExceptionally(error);
                 }));
                 return;
@@ -529,7 +700,9 @@ public final class MainWindow extends BorderPane {
             resultsPane.clearResults();
             applyCatalogOnFxThread(openResult.catalog());
             workspaceTabs.getSelectionModel().select(schemaTab);
-            String status = StudioFormat.formatOpenStatus(openResult);
+            String status = createNew
+                    ? "Created " + name + " (0 tables)"
+                    : StudioFormat.formatOpenStatus(openResult);
             statusMessageLabel.setText(status);
             executionMessagesPane.appendInfo(status);
             resultFuture.complete(openResult);
@@ -838,6 +1011,8 @@ public final class MainWindow extends BorderPane {
         CatalogSnapshot.TransactionStatusSnapshot tx = currentCatalog.transaction();
         boolean canRollback = open && tx.active() && !tx.failStop();
 
+        newMenuItem.setDisable(busy || exiting);
+        newButton.setDisable(busy || exiting);
         openMenuItem.setDisable(busy || exiting);
         openButton.setDisable(busy || exiting);
         closeMenuItem.setDisable(busy || exiting || !open);
@@ -898,6 +1073,24 @@ public final class MainWindow extends BorderPane {
 
     String getStatusMessageText() {
         return statusMessageLabel.getText();
+    }
+
+    String getVersionBadgeText() {
+        return versionBadge.getText();
+    }
+
+    private void showAboutDialog() {
+        Alert alert = new Alert(Alert.AlertType.INFORMATION);
+        alert.initOwner(ownerStage);
+        alert.setTitle("About MiniDB Studio");
+        alert.setHeaderText("MiniDB Studio " + APP_VERSION);
+        alert.setContentText(
+                "Desktop workbench and SQL REPL for MiniDB\n"
+                        + "Java " + System.getProperty("java.version") + " | JavaFX 27.0.1.1\n"
+                        + "Database and WAL format compatible with MiniDB 1.x\n"
+                        + "MIT License — Copyright (c) 2026 Divyal Goli"
+        );
+        alert.showAndWait();
     }
 
     boolean isCloseDisabled() {
