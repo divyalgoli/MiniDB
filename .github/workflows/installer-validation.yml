@@ -1,0 +1,583 @@
+name: Installer Validation
+
+on:
+  push:
+    branches:
+      - feature/minidb-1.2.1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inst-val-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-installer:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64 MSI (windows-2025)
+            os: windows-2025
+            arch: x64
+            fx_platform: windows-x64
+          - label: Linux x64 DEB (ubuntu-24.04)
+            os: ubuntu-24.04
+            arch: x64
+            fx_platform: linux-x64
+          - label: macOS ARM64 DMG (macos-15)
+            os: macos-15
+            arch: arm64
+            fx_platform: osx-aarch64
+          - label: macOS Intel x64 DMG (macos-15-intel)
+            os: macos-15-intel
+            arch: x64
+            fx_platform: osx-x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 27 (Azul Zulu)
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '27'
+          architecture: ${{ matrix.arch }}
+          cache: maven
+
+      - name: Verify Java 27, Maven, and runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a || true
+          java -version
+          mvn -version
+          java_spec="$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java\.specification\.version/{gsub(/^[ \t]+|[ \t\r]+$/, "", $2); print $2}')"
+          if [ "$java_spec" != "27" ]; then
+            echo "Expected Java specification version 27, got: '$java_spec'" >&2
+            exit 1
+          fi
+
+      - name: Install Linux installer and JavaFX runtime prerequisites
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            fakeroot \
+            dpkg \
+            desktop-file-utils \
+            xdg-utils \
+            libgtk-3-0 \
+            libgl1 \
+            libglx-mesa0 \
+            libxtst6 \
+            libxrender1 \
+            libxi6
+
+      - name: Install WiX Toolset v5 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet tool install --global wix --version 5.0.2
+          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          $env:PATH = "$dotnetTools;$env:PATH"
+          Add-Content -Path $env:GITHUB_PATH -Value $dotnetTools
+          wix extension add --global WixToolset.Util.wixext/5.0.2
+          wix extension add --global WixToolset.UI.wixext/5.0.2
+          wix --version
+
+      - name: Run Maven test suite (Linux Xvfb)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: xvfb-run -a mvn -B clean test
+
+      - name: Run Maven test suite
+        if: matrix.os != 'ubuntu-24.04'
+        shell: bash
+        run: mvn -B clean test
+
+      - name: Build Windows app-image and MSI installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:GITHUB_WORKSPACE\packaging\package.ps1" -WithInstaller
+
+      - name: Build Unix app-image and native installer
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash packaging/package.sh --installer
+
+      - name: Verify Windows MSI metadata, install, CLI/Studio launch, upgrade, and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $workspace = $env:GITHUB_WORKSPACE
+          $distDir = Join-Path $workspace "target\packaging\dist"
+          $msi = Get-ChildItem -Path $distDir -Filter "minidb-studio-*-windows-x64.msi" | Select-Object -First 1
+          if (-not $msi) { throw "Windows MSI installer not found in $distDir" }
+
+          $shaFile = "$($msi.FullName).sha256"
+          if (-not (Test-Path $shaFile)) { throw "Checksum file not found: $shaFile" }
+          $expectedHash = ((Get-Content -Path $shaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Path $msi.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "MSI SHA-256 mismatch: expected $expectedHash, got $actualHash"
+          }
+
+          $props = @{}
+          foreach ($line in Get-Content -Path (Join-Path $workspace "packaging\installer.properties")) {
+            $t = $line.Trim()
+            if ($t -and -not $t.StartsWith("#") -and $t.Contains("=")) {
+              $i = $t.IndexOf("=")
+              $props[$t.Substring(0, $i).Trim()] = $t.Substring($i + 1).Trim()
+            }
+          }
+          $expectedUpgradeCode = "{$($props['WIN_UPGRADE_UUID'].ToUpperInvariant())}"
+
+          $workRoot = Join-Path $env:RUNNER_TEMP ("minidb-msi-test-" + [guid]::NewGuid().ToString("N"))
+          $dbDir = Join-Path $workRoot "user-dbs"
+          $upgradeDir = Join-Path $workRoot "upgrade-1.2.1"
+          $upgradeImgDest = Join-Path $upgradeDir "img"
+          $upgradeMsiDest = Join-Path $upgradeDir "msi"
+          New-Item -ItemType Directory -Force -Path $workRoot, $dbDir, $upgradeImgDest, $upgradeMsiDest | Out-Null
+
+          # Inspect MSI properties on a temporary copy to prevent file locking.
+          $msiCopy = Join-Path $workRoot "inspect.msi"
+          Copy-Item -Path $msi.FullName -Destination $msiCopy -Force
+          $msiProps = @{}
+          $wi = New-Object -ComObject WindowsInstaller.Installer
+          $db = $wi.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $wi, @($msiCopy, 0))
+          $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT Property, Value FROM Property"))
+          $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
+          while ($true) {
+            $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+            if ($null -eq $rec) { break }
+            $pName = $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, @(1))
+            $pVal = $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, @(2))
+            $msiProps[$pName] = $pVal
+            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($rec)
+          }
+          [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+          [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($db)
+          [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($wi)
+          [GC]::Collect()
+          [GC]::WaitForPendingFinalizers()
+
+          if ($msiProps["ProductName"] -ne "MiniDB Studio") { throw "Unexpected MSI ProductName: $($msiProps['ProductName'])" }
+          if ($msiProps["Manufacturer"] -ne $props["VENDOR"]) { throw "Unexpected MSI Manufacturer: $($msiProps['Manufacturer'])" }
+          if ($msiProps["UpgradeCode"].ToUpperInvariant() -ne $expectedUpgradeCode) {
+            throw "MSI UpgradeCode mismatch: expected $expectedUpgradeCode, got $($msiProps['UpgradeCode'])"
+          }
+          Write-Output "Verified MSI metadata: ProductName=$($msiProps['ProductName']), ProductVersion=$($msiProps['ProductVersion']), UpgradeCode=$($msiProps['UpgradeCode'])"
+
+          function Get-MiniDbUninstallEntries {
+            Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -eq "MiniDB Studio" }
+          }
+
+          $installDir = "C:\Program Files\MiniDB Studio"
+          $installedDb = Join-Path $dbDir "installed.db"
+          $origJavaHome = $env:JAVA_HOME
+          $origPath = $env:PATH
+          $studioProc = $null
+          $installedUpgradeMsi = $null
+
+          try {
+            $installLog = Join-Path $workRoot "install-1.2.0.log"
+            $pInstall = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $msi.FullName, "/qn", "/l*v", $installLog) -Wait -PassThru
+            if ($pInstall.ExitCode -ne 0) {
+              Get-Content $installLog -Tail 40 -ErrorAction SilentlyContinue
+              throw "MSI install failed with exit code $($pInstall.ExitCode)"
+            }
+
+            $entries120 = @(Get-MiniDbUninstallEntries)
+            if ($entries120.Count -ne 1 -or $entries120[0].DisplayVersion -ne $msiProps["ProductVersion"]) {
+              throw "Expected 1 installed MiniDB Studio entry at version $($msiProps['ProductVersion']), found: $($entries120 | Out-String)"
+            }
+
+            $cliExe = Join-Path $installDir "minidb-cli.exe"
+            $studioExe = Join-Path $installDir "MiniDB Studio.exe"
+            if (-not (Test-Path $cliExe) -or -not (Test-Path $studioExe)) {
+              throw "Installed executables missing under $installDir"
+            }
+
+            $startMenuLnk = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\$($props['WIN_MENU_GROUP'])\MiniDB Studio.lnk"
+            $desktopPublicLnk = Join-Path $env:Public "Desktop\MiniDB Studio.lnk"
+            $desktopUserLnk = Join-Path $env:USERPROFILE "Desktop\MiniDB Studio.lnk"
+            if (-not (Test-Path $startMenuLnk)) { throw "Start Menu shortcut missing: $startMenuLnk" }
+            if (-not ((Test-Path $desktopPublicLnk) -or (Test-Path $desktopUserLnk))) {
+              throw "Desktop shortcut missing at $desktopPublicLnk or $desktopUserLnk"
+            }
+
+            $env:JAVA_HOME = ""
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+
+            $sqlFile = Join-Path $workRoot "smoke.sql"
+            @(
+              "CREATE TABLE t (id INT, name VARCHAR(32));",
+              "INSERT INTO t VALUES (1, 'msi_ok');",
+              "SELECT id, name FROM t;",
+              ".exit"
+            ) | Set-Content -Path $sqlFile -Encoding Ascii
+
+            $cliOutput = Get-Content -Path $sqlFile | & $cliExe $installedDb 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $cliOutput -notmatch "msi_ok") {
+              throw "Installed minidb-cli failed: $cliOutput"
+            }
+
+            $studioProc = Start-Process -FilePath $studioExe -PassThru
+            Start-Sleep -Seconds 5
+            $studioProc.Refresh()
+            if ($studioProc.HasExited) {
+              throw "Installed MiniDB Studio exited unexpectedly with code $($studioProc.ExitCode)"
+            }
+            Stop-Process -Id $studioProc.Id -Force
+            $studioProc = $null
+
+            # Verify upgrade continuity using an ephemeral 1.2.1 MSI built in RUNNER_TEMP (not uploaded).
+            $env:JAVA_HOME = $origJavaHome
+            $env:PATH = $origPath
+            $jpackageExe = Join-Path $env:JAVA_HOME "bin\jpackage.exe"
+            [xml]$pom = Get-Content -Path (Join-Path $workspace "pom.xml") -Raw
+            $finalJar = "$($pom.project.artifactId.Trim())-$($pom.project.version.Trim()).jar"
+
+            & $jpackageExe `
+              --type app-image `
+              --name "MiniDB Studio" `
+              --app-version "1.2.1" `
+              --vendor $props["VENDOR"] `
+              --description "MiniDB Studio Desktop Workbench and CLI" `
+              --icon (Join-Path $workspace "packaging\icons\minidb.ico") `
+              --runtime-image (Join-Path $workspace "target\packaging\runtime") `
+              --input (Join-Path $workspace "target\packaging\input") `
+              --main-jar $finalJar `
+              --main-class "com.minidb.gui.StudioLauncher" `
+              --java-options "--add-modules=javafx.controls" `
+              --java-options "--enable-native-access=javafx.graphics" `
+              --add-launcher "minidb-cli=$(Join-Path $workspace 'packaging\launchers\cli.properties')" `
+              --dest $upgradeImgDest
+            if ($LASTEXITCODE -ne 0) { throw "jpackage temporary 1.2.1 app-image failed" }
+
+            & $jpackageExe `
+              --type msi `
+              --app-image (Join-Path $upgradeImgDest "MiniDB Studio") `
+              --name "MiniDB Studio" `
+              --app-version "1.2.1" `
+              --vendor $props["VENDOR"] `
+              --description "MiniDB Studio Desktop Workbench and CLI" `
+              --copyright $props["COPYRIGHT"] `
+              --about-url $props["ABOUT_URL"] `
+              --license-file (Join-Path $workspace "LICENSE") `
+              --win-dir-chooser `
+              --win-menu `
+              --win-menu-group $props["WIN_MENU_GROUP"] `
+              --win-shortcut `
+              --win-upgrade-uuid $props["WIN_UPGRADE_UUID"] `
+              --dest $upgradeMsiDest
+            if ($LASTEXITCODE -ne 0) { throw "jpackage temporary 1.2.1 msi failed" }
+
+            $upgradeMsi = Get-ChildItem -Path $upgradeMsiDest -Filter "*.msi" | Select-Object -First 1
+            $upgradeLog = Join-Path $workRoot "upgrade-1.2.1.log"
+            $pUpgrade = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $upgradeMsi.FullName, "/qn", "/l*v", $upgradeLog) -Wait -PassThru
+            if ($pUpgrade.ExitCode -ne 0) {
+              Get-Content $upgradeLog -Tail 40 -ErrorAction SilentlyContinue
+              throw "MSI upgrade install failed with exit code $($pUpgrade.ExitCode)"
+            }
+            $installedUpgradeMsi = $upgradeMsi.FullName
+
+            $entries121 = @(Get-MiniDbUninstallEntries)
+            if ($entries121.Count -ne 1 -or $entries121[0].DisplayVersion -ne "1.2.1") {
+              throw "Expected 1 upgraded MiniDB Studio entry at version 1.2.1, found: $($entries121 | Out-String)"
+            }
+
+            $verifySql = Join-Path $workRoot "verify.sql"
+            @("SELECT id, name FROM t;", ".exit") | Set-Content -Path $verifySql -Encoding Ascii
+            $postUpgradeOut = Get-Content -Path $verifySql | & $cliExe $installedDb 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $postUpgradeOut -notmatch "msi_ok") {
+              throw "User DB verification failed after MSI upgrade: $postUpgradeOut"
+            }
+
+            $uninstallLog = Join-Path $workRoot "uninstall.log"
+            $pUninstall = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/x", $installedUpgradeMsi, "/qn", "/l*v", $uninstallLog) -Wait -PassThru
+            if ($pUninstall.ExitCode -ne 0) {
+              Get-Content $uninstallLog -Tail 40 -ErrorAction SilentlyContinue
+              throw "MSI uninstall failed with exit code $($pUninstall.ExitCode)"
+            }
+            $installedUpgradeMsi = $null
+
+            if (@(Get-MiniDbUninstallEntries).Count -ne 0) {
+              throw "MiniDB Studio registry entry still present after uninstall."
+            }
+            if (Test-Path $installDir) {
+              throw "Install directory still exists after uninstall: $installDir"
+            }
+            if ((Test-Path $startMenuLnk) -or (Test-Path $desktopPublicLnk)) {
+              throw "Shortcuts still exist after uninstall."
+            }
+            if (-not (Test-Path $installedDb)) {
+              throw "User database outside install dir was unexpectedly removed on uninstall: $installedDb"
+            }
+          } finally {
+            $env:JAVA_HOME = $origJavaHome
+            $env:PATH = $origPath
+            if ($studioProc -and -not $studioProc.HasExited) {
+              Stop-Process -Id $studioProc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          {
+            "### $($env:MATRIX_LABEL)"
+            "- Installer: ``$($msi.Name)`` ($($msi.Length) bytes)"
+            "- SHA-256: ``$actualHash``"
+            "- Verified MSI metadata, Start Menu & Desktop shortcuts, scrubbed CLI/Studio launch, 1.2.0 -> 1.2.1 upgrade, user DB persistence, and clean uninstall."
+          } | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+
+      - name: Verify macOS DMG mounting, bundle structure, CLI, and Studio launch
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg_file="$(find target/packaging/dist -maxdepth 1 -name 'minidb-studio-*-macos-*.dmg' | head -n 1)"
+          if [ -z "$dmg_file" ] || [ ! -f "$dmg_file" ]; then
+            echo "macOS DMG installer not found in target/packaging/dist" >&2
+            exit 1
+          fi
+          case "$(basename "$dmg_file")" in
+            *-unsigned.dmg) echo "Confirmed unsigned CI DMG naming: $(basename "$dmg_file")" ;;
+            *)
+              echo "Expected -unsigned.dmg installer name, got: $(basename "$dmg_file")" >&2
+              exit 1
+              ;;
+          esac
+
+          sha_file="${dmg_file}.sha256"
+          expected_hash="$(awk '{print tolower($1)}' "$sha_file")"
+          actual_hash="$(shasum -a 256 "$dmg_file" | awk '{print tolower($1)}')"
+          if [ "$actual_hash" != "$expected_hash" ]; then
+            echo "DMG SHA-256 mismatch: expected $expected_hash, got $actual_hash" >&2
+            exit 1
+          fi
+
+          work_root="$(mktemp -d "${RUNNER_TEMP}/minidb-dmg-test.XXXXXX")"
+          mount_point=""
+          studio_pid=""
+          cleanup() {
+            if [ -n "$studio_pid" ] && kill -0 "$studio_pid" 2>/dev/null; then
+              kill "$studio_pid" 2>/dev/null || true
+              wait "$studio_pid" 2>/dev/null || true
+            fi
+            if [ -n "$mount_point" ]; then
+              hdiutil detach "$mount_point" -quiet || hdiutil detach "$mount_point" -force -quiet || true
+            fi
+            rm -rf "$work_root"
+          }
+          trap cleanup EXIT
+
+          attach_out="$({ yes || true; } | hdiutil attach "$dmg_file" -nobrowse -readonly)"
+          echo "$attach_out"
+          mount_point="$(echo "$attach_out" | awk -F'\t' '/\/Volumes\//{print $NF; exit}')"
+          if [ -z "$mount_point" ] || [ ! -d "$mount_point/MiniDB Studio.app" ]; then
+            echo "Failed to locate MiniDB Studio.app inside mounted DMG at '$mount_point'" >&2
+            exit 1
+          fi
+
+          app_copy="$work_root/MiniDB Studio.app"
+          ditto "$mount_point/MiniDB Studio.app" "$app_copy"
+          hdiutil detach "$mount_point" -quiet
+          mount_point=""
+
+          for required in \
+            "$app_copy/Contents/Info.plist" \
+            "$app_copy/Contents/MacOS/MiniDB Studio" \
+            "$app_copy/Contents/MacOS/minidb-cli" \
+            "$app_copy/Contents/Resources/LICENSE" \
+            "$app_copy/Contents/Resources/THIRD-PARTY-NOTICES.md" \
+            "$app_copy/Contents/Resources/MiniDB Studio.icns"; do
+            if [ ! -e "$required" ]; then
+              echo "Missing expected bundle item: $required" >&2
+              exit 1
+            fi
+          done
+
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_copy/Contents/Info.plist")"
+          if [ "$bundle_id" != "com.minidb.studio" ]; then
+            echo "Unexpected CFBundleIdentifier: $bundle_id" >&2
+            exit 1
+          fi
+
+          db_dir="$work_root/user-dbs"
+          mkdir -p "$db_dir"
+          cli_out="$(printf '%s\n' \
+            "CREATE TABLE t (id INT, name VARCHAR(32));" \
+            "INSERT INTO t VALUES (1, 'dmg_ok');" \
+            "SELECT id, name FROM t;" \
+            ".exit" | env -i HOME="$HOME" PATH="/usr/bin:/bin" "$app_copy/Contents/MacOS/minidb-cli" "$db_dir/installed.db")"
+          echo "$cli_out"
+          echo "$cli_out" | grep -q "dmg_ok"
+
+          studio_log="$work_root/studio.log"
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" "$app_copy/Contents/MacOS/MiniDB Studio" >"$studio_log" 2>&1 &
+          studio_pid=$!
+          for _ in 1 2 3 4 5; do
+            sleep 1
+            if ! kill -0 "$studio_pid" 2>/dev/null; then
+              echo "Installed Studio exited unexpectedly:" >&2
+              cat "$studio_log" >&2 || true
+              exit 1
+            fi
+          done
+          kill "$studio_pid" 2>/dev/null || true
+          wait "$studio_pid" 2>/dev/null || true
+          studio_pid=""
+
+          if find "$app_copy" \( -name '*.db' -o -name '*.wal' -o -name '*.lock' \) | grep -q .; then
+            echo "Unexpected DB files inside app bundle" >&2
+            exit 1
+          fi
+
+          dmg_bytes="$(wc -c < "$dmg_file" | tr -d ' ')"
+          {
+            echo "### $MATRIX_LABEL"
+            echo "- Installer: \`$(basename "$dmg_file")\` (${dmg_bytes} bytes)"
+            echo "- SHA-256: \`$actual_hash\`"
+            echo "- Verified DMG mount, bundle structure, CFBundleIdentifier, scrubbed CLI & Studio launch."
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+
+      - name: Verify Linux DEB metadata, install, desktop entry, CLI/Studio launch, and removal
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb_file="$(find target/packaging/dist -maxdepth 1 -name 'minidb-studio-*-linux-x64.deb' | head -n 1)"
+          if [ -z "$deb_file" ] || [ ! -f "$deb_file" ]; then
+            echo "Linux .deb installer not found in target/packaging/dist" >&2
+            exit 1
+          fi
+
+          sha_file="${deb_file}.sha256"
+          expected_hash="$(awk '{print tolower($1)}' "$sha_file")"
+          actual_hash="$(sha256sum "$deb_file" | awk '{print tolower($1)}')"
+          if [ "$actual_hash" != "$expected_hash" ]; then
+            echo "DEB SHA-256 mismatch: expected $expected_hash, got $actual_hash" >&2
+            exit 1
+          fi
+
+          dpkg-deb --info "$deb_file"
+          dpkg-deb --field "$deb_file" Package | grep -qx "minidb-studio"
+          dpkg-deb --field "$deb_file" Depends | grep -q "libgtk-3-0"
+          dpkg-deb --contents "$deb_file" | grep -q "MiniDB Studio.png"
+
+          work_root="$(mktemp -d "${RUNNER_TEMP}/minidb-deb-test.XXXXXX")"
+          studio_pid=""
+          cleanup() {
+            if [ -n "$studio_pid" ] && kill -0 "$studio_pid" 2>/dev/null; then
+              kill "$studio_pid" 2>/dev/null || true
+              wait "$studio_pid" 2>/dev/null || true
+            fi
+            sudo dpkg -r minidb-studio >/dev/null 2>&1 || true
+            rm -rf "$work_root"
+          }
+          trap cleanup EXIT
+
+          sudo dpkg -i "$deb_file"
+
+          for required in \
+            "/opt/minidb-studio/bin/MiniDB Studio" \
+            "/opt/minidb-studio/bin/minidb-cli" \
+            "/opt/minidb-studio/LICENSE" \
+            "/opt/minidb-studio/THIRD-PARTY-NOTICES.md" \
+            "/opt/minidb-studio/lib/MiniDB Studio.png"; do
+            if [ ! -e "$required" ]; then
+              echo "Missing expected installed file: $required" >&2
+              exit 1
+            fi
+          done
+
+          desktop_file="$(find /opt/minidb-studio /usr/share/applications -name '*.desktop' 2>/dev/null | head -n 1 || true)"
+          if [ -z "$desktop_file" ] || [ ! -f "$desktop_file" ]; then
+            echo "Desktop shortcut file not found after .deb install" >&2
+            exit 1
+          fi
+          echo "Found desktop entry: $desktop_file"
+          desktop-file-validate "$desktop_file"
+          grep -q "MiniDB Studio" "$desktop_file"
+
+          db_dir="$work_root/user-dbs"
+          mkdir -p "$db_dir"
+          cli_out="$(printf '%s\n' \
+            "CREATE TABLE t (id INT, name VARCHAR(32));" \
+            "INSERT INTO t VALUES (1, 'deb_ok');" \
+            "SELECT id, name FROM t;" \
+            ".exit" | env -i HOME="$HOME" PATH="/usr/bin:/bin" /opt/minidb-studio/bin/minidb-cli "$db_dir/installed.db")"
+          echo "$cli_out"
+          echo "$cli_out" | grep -q "deb_ok"
+
+          studio_log="$work_root/studio.log"
+          xvfb-run -a /opt/minidb-studio/bin/MiniDB\ Studio >"$studio_log" 2>&1 &
+          studio_pid=$!
+          for _ in 1 2 3 4 5; do
+            sleep 1
+            if ! kill -0 "$studio_pid" 2>/dev/null; then
+              echo "Installed Studio exited unexpectedly:" >&2
+              cat "$studio_log" >&2 || true
+              exit 1
+            fi
+          done
+          kill "$studio_pid" 2>/dev/null || true
+          wait "$studio_pid" 2>/dev/null || true
+          studio_pid=""
+
+          if find /opt/minidb-studio \( -name '*.db' -o -name '*.wal' -o -name '*.lock' \) | grep -q .; then
+            echo "Unexpected DB files inside /opt/minidb-studio" >&2
+            exit 1
+          fi
+
+          sudo dpkg -r minidb-studio
+          if [ -d /opt/minidb-studio ]; then
+            echo "/opt/minidb-studio still exists after package removal" >&2
+            exit 1
+          fi
+          if [ ! -f "$db_dir/installed.db" ]; then
+            echo "User database outside install dir was removed on package uninstall" >&2
+            exit 1
+          fi
+
+          deb_bytes="$(wc -c < "$deb_file" | tr -d ' ')"
+          {
+            echo "### $MATRIX_LABEL"
+            echo "- Installer: \`$(basename "$deb_file")\` (${deb_bytes} bytes)"
+            echo "- SHA-256: \`$actual_hash\`"
+            echo "- Verified .deb metadata, desktop entry, scrubbed CLI & Xvfb Studio launch, user DB persistence, and clean removal."
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
+
+      - name: Upload native installer artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer-${{ matrix.fx_platform }}
+          path: |
+            target/packaging/dist/*.msi
+            target/packaging/dist/*.msi.sha256
+            target/packaging/dist/*.dmg
+            target/packaging/dist/*.dmg.sha256
+            target/packaging/dist/*.deb
+            target/packaging/dist/*.deb.sha256
+          if-no-files-found: error
+          retention-days: 14

@@ -2,9 +2,11 @@
 set -euo pipefail
 
 SKIP_BUILD=false
+WITH_INSTALLER=false
 for arg in "$@"; do
   case "$arg" in
     --skip-build) SKIP_BUILD=true ;;
+    --installer) WITH_INSTALLER=true ;;
     *)
       echo "Unknown option: $arg" >&2
       exit 1
@@ -94,6 +96,33 @@ lookup_checksum() {
   ' "$manifest"
 }
 
+read_installer_prop() {
+  local key="$1"
+  local props_file="$REPO_ROOT/packaging/installer.properties"
+  if [[ ! -f "$props_file" ]]; then
+    echo "Installer properties file not found: $props_file" >&2
+    exit 1
+  fi
+  awk -v k="$key" '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      idx = index($0, "=")
+      if (idx > 1) {
+        prop = substr($0, 1, idx - 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", prop)
+        if (prop == k) {
+          val = substr($0, idx + 1)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+          print val
+          found = 1
+          exit
+        }
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$props_file"
+}
+
 JDK_HOME="$(resolve_jdk27_home)"
 JLINK="$JDK_HOME/bin/jlink"
 JPACKAGE="$JDK_HOME/bin/jpackage"
@@ -176,11 +205,34 @@ APP_NAME="MiniDB Studio"
 CLI_PROPS_UNIX="$PKG_ROOT/cli-unix.properties"
 grep -Ev '^[[:space:]]*win-' "$REPO_ROOT/packaging/launchers/cli.properties" > "$CLI_PROPS_UNIX"
 
+VENDOR="$(read_installer_prop VENDOR)"
+COPYRIGHT="$(read_installer_prop COPYRIGHT)"
+ABOUT_URL="$(read_installer_prop ABOUT_URL)"
+
+JPACKAGE_IMAGE_ARGS=()
+if [[ "$OS_RAW" == "Darwin" ]]; then
+  if [[ -n "${MINIDB_MAC_SIGN_IDENTITY:-}" ]]; then
+    echo "Signed macOS builds are not yet supported; unset MINIDB_MAC_SIGN_IDENTITY." >&2
+    exit 1
+  fi
+  ICON_PATH="$REPO_ROOT/packaging/icons/minidb.icns"
+  MAC_PACKAGE_ID="$(read_installer_prop MAC_PACKAGE_ID)"
+  JPACKAGE_IMAGE_ARGS+=(--icon "$ICON_PATH" --mac-package-identifier "$MAC_PACKAGE_ID" --mac-package-name "$APP_NAME")
+else
+  ICON_PATH="$REPO_ROOT/packaging/icons/minidb.png"
+  JPACKAGE_IMAGE_ARGS+=(--icon "$ICON_PATH")
+fi
+
+if [[ ! -f "$ICON_PATH" ]]; then
+  echo "Application icon not found: $ICON_PATH" >&2
+  exit 1
+fi
+
 "$JPACKAGE" \
   --type app-image \
   --name "$APP_NAME" \
   --app-version "$PROJECT_VERSION" \
-  --vendor "Divyal Goli" \
+  --vendor "$VENDOR" \
   --description "MiniDB Studio Desktop Workbench and CLI" \
   --runtime-image "$RUNTIME_DIR" \
   --input "$INPUT_DIR" \
@@ -189,6 +241,7 @@ grep -Ev '^[[:space:]]*win-' "$REPO_ROOT/packaging/launchers/cli.properties" > "
   --java-options "--add-modules=javafx.controls" \
   --java-options "--enable-native-access=javafx.graphics" \
   --add-launcher "minidb-cli=$CLI_PROPS_UNIX" \
+  "${JPACKAGE_IMAGE_ARGS[@]}" \
   --dest "$IMAGE_DEST_DIR"
 
 if [[ "$OS_RAW" == "Darwin" ]]; then
@@ -208,3 +261,84 @@ printf '%s *%s\n' "$ARCHIVE_SHA" "$OUT_ARCHIVE" > "$DIST_DIR/$OUT_ARCHIVE.sha256
 
 echo "App image ready in: $IMAGE_DEST_DIR"
 echo "Portable archive: $DIST_DIR/$OUT_ARCHIVE ($ARCHIVE_SHA)"
+
+if [[ "$WITH_INSTALLER" == "true" ]]; then
+  INSTALLER_TMP_DIR="$PKG_ROOT/installer-tmp"
+  rm -rf "$INSTALLER_TMP_DIR"
+  mkdir -p "$INSTALLER_TMP_DIR"
+
+  if [[ "$OS_RAW" == "Darwin" ]]; then
+    if ! command -v hdiutil >/dev/null 2>&1; then
+      echo "hdiutil is required to build macOS .dmg installers." >&2
+      exit 1
+    fi
+    if [[ "$FX_PLATFORM" == "osx-aarch64" ]]; then
+      MAC_ARCH_LABEL="macos-arm64"
+    else
+      MAC_ARCH_LABEL="macos-x64"
+    fi
+
+    "$JPACKAGE" \
+      --type dmg \
+      --app-image "$APP_BUNDLE" \
+      --name "$APP_NAME" \
+      --app-version "$PROJECT_VERSION" \
+      --vendor "$VENDOR" \
+      --description "MiniDB Studio Desktop Workbench and CLI" \
+      --copyright "$COPYRIGHT" \
+      --about-url "$ABOUT_URL" \
+      --license-file "$REPO_ROOT/LICENSE" \
+      --dest "$INSTALLER_TMP_DIR"
+
+    BUILT_DMG="$(find "$INSTALLER_TMP_DIR" -maxdepth 1 -name '*.dmg' | head -n 1)"
+    if [[ -z "$BUILT_DMG" || ! -f "$BUILT_DMG" ]]; then
+      echo "jpackage --type dmg did not produce a .dmg file in $INSTALLER_TMP_DIR." >&2
+      exit 1
+    fi
+
+    INSTALLER_NAME="${ARTIFACT_ID}-studio-${PROJECT_VERSION}-${MAC_ARCH_LABEL}-unsigned.dmg"
+    mv -f "$BUILT_DMG" "$DIST_DIR/$INSTALLER_NAME"
+  else
+    for req_cmd in dpkg fakeroot; do
+      if ! command -v "$req_cmd" >/dev/null 2>&1; then
+        echo "Required Linux packaging tool '$req_cmd' was not found on PATH." >&2
+        exit 1
+      fi
+    done
+
+    LINUX_PACKAGE_NAME="$(read_installer_prop LINUX_PACKAGE_NAME)"
+    LINUX_DEB_MAINTAINER="$(read_installer_prop LINUX_DEB_MAINTAINER)"
+    LINUX_MENU_GROUP="$(read_installer_prop LINUX_MENU_GROUP)"
+    LINUX_PACKAGE_DEPS="$(read_installer_prop LINUX_PACKAGE_DEPS)"
+
+    "$JPACKAGE" \
+      --type deb \
+      --app-image "$APP_IMAGE_ROOT" \
+      --name "$APP_NAME" \
+      --app-version "$PROJECT_VERSION" \
+      --vendor "$VENDOR" \
+      --description "MiniDB Studio Desktop Workbench and CLI" \
+      --copyright "$COPYRIGHT" \
+      --about-url "$ABOUT_URL" \
+      --license-file "$REPO_ROOT/LICENSE" \
+      --linux-package-name "$LINUX_PACKAGE_NAME" \
+      --linux-deb-maintainer "$LINUX_DEB_MAINTAINER" \
+      --linux-menu-group "$LINUX_MENU_GROUP" \
+      --linux-package-deps "$LINUX_PACKAGE_DEPS" \
+      --linux-shortcut \
+      --dest "$INSTALLER_TMP_DIR"
+
+    BUILT_DEB="$(find "$INSTALLER_TMP_DIR" -maxdepth 1 -name '*.deb' | head -n 1)"
+    if [[ -z "$BUILT_DEB" || ! -f "$BUILT_DEB" ]]; then
+      echo "jpackage --type deb did not produce a .deb file in $INSTALLER_TMP_DIR." >&2
+      exit 1
+    fi
+
+    INSTALLER_NAME="${ARTIFACT_ID}-studio-${PROJECT_VERSION}-linux-x64.deb"
+    mv -f "$BUILT_DEB" "$DIST_DIR/$INSTALLER_NAME"
+  fi
+
+  INSTALLER_SHA="$(sha256_file "$DIST_DIR/$INSTALLER_NAME")"
+  printf '%s *%s\n' "$INSTALLER_SHA" "$INSTALLER_NAME" > "$DIST_DIR/$INSTALLER_NAME.sha256"
+  echo "Native installer: $DIST_DIR/$INSTALLER_NAME ($INSTALLER_SHA)"
+fi

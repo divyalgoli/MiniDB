@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$WithInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,6 +68,26 @@ function Get-ManifestChecksum([string]$ManifestPath, [string]$ArchiveName) {
     throw "Checksum for '$ArchiveName' not found in '$ManifestPath'."
 }
 
+function Read-InstallerProperties {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) {
+        throw "Installer properties file not found: $Path"
+    }
+    $props = @{}
+    foreach ($line in Get-Content -Path $Path) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed -or $trimmed.StartsWith("#")) {
+            continue
+        }
+        $idx = $trimmed.IndexOf("=")
+        if ($idx -lt 1) {
+            throw "Malformed property line in ${Path}: $trimmed"
+        }
+        $props[$trimmed.Substring(0, $idx).Trim()] = $trimmed.Substring($idx + 1).Trim()
+    }
+    return $props
+}
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
 Push-Location $repoRoot
@@ -79,6 +100,9 @@ try {
     $jlink = Join-Path $jdkHome "bin\jlink.exe"
     $jpackage = Join-Path $jdkHome "bin\jpackage.exe"
     $mvnCmd = Resolve-MavenCommand
+    if ($WithInstaller -and -not (Get-Command wix -ErrorAction SilentlyContinue)) {
+        throw "WiX Toolset v5 ('wix') was not found on PATH. Install WiX v5 (and WixToolset.Util.wixext / WixToolset.UI.wixext) to build the .msi installer."
+    }
 
     [xml]$pom = Get-Content -Path (Join-Path $repoRoot "pom.xml") -Raw
     $artifactId = $pom.project.artifactId.Trim()
@@ -165,6 +189,10 @@ try {
 
     $appName = "MiniDB Studio"
     $launcherProps = Join-Path $repoRoot "packaging\launchers\cli.properties"
+    $winIconPath = Join-Path $repoRoot "packaging\icons\minidb.ico"
+    if (-not (Test-Path $winIconPath)) {
+        throw "Windows application icon not found: $winIconPath"
+    }
     Write-Host "Running jpackage (--type app-image)..."
     & $jpackage `
         --type app-image `
@@ -172,6 +200,7 @@ try {
         --app-version $projectVersion `
         --vendor "Divyal Goli" `
         --description "MiniDB Studio Desktop Workbench and CLI" `
+        --icon $winIconPath `
         --runtime-image $runtimeDir `
         --input $inputDir `
         --main-jar $finalJarName `
@@ -200,6 +229,59 @@ try {
 
     Write-Host "App image ready: $appImageRoot"
     Write-Host "Portable archive: $zipPath ($zipSha)"
+
+    if ($WithInstaller) {
+        $installerProps = Read-InstallerProperties -Path (Join-Path $repoRoot "packaging\installer.properties")
+        foreach ($requiredKey in @("WIN_UPGRADE_UUID", "WIN_MENU_GROUP", "VENDOR", "COPYRIGHT", "ABOUT_URL")) {
+            if (-not $installerProps.ContainsKey($requiredKey) -or -not $installerProps[$requiredKey]) {
+                throw "Missing required property '$requiredKey' in packaging\installer.properties."
+            }
+        }
+
+        $installerTmpDir = Join-Path $pkgRoot "installer-tmp"
+        if (Test-Path $installerTmpDir) {
+            Remove-Item -Recurse -Force $installerTmpDir
+        }
+        New-Item -ItemType Directory -Force -Path $installerTmpDir | Out-Null
+
+        Write-Host "Running jpackage (--type msi)..."
+        & $jpackage `
+            --type msi `
+            --app-image $appImageRoot `
+            --name $appName `
+            --app-version $projectVersion `
+            --vendor $installerProps["VENDOR"] `
+            --description "MiniDB Studio Desktop Workbench and CLI" `
+            --copyright $installerProps["COPYRIGHT"] `
+            --about-url $installerProps["ABOUT_URL"] `
+            --license-file (Join-Path $repoRoot "LICENSE") `
+            --win-dir-chooser `
+            --win-menu `
+            --win-menu-group $installerProps["WIN_MENU_GROUP"] `
+            --win-shortcut `
+            --win-upgrade-uuid $installerProps["WIN_UPGRADE_UUID"] `
+            --dest $installerTmpDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "jpackage --type msi failed with exit code $LASTEXITCODE."
+        }
+
+        $builtMsi = Get-ChildItem -Path $installerTmpDir -Filter "*.msi" | Select-Object -First 1
+        if (-not $builtMsi) {
+            throw "jpackage --type msi did not produce an .msi file in $installerTmpDir."
+        }
+
+        $msiName = "$artifactId-studio-$projectVersion-windows-x64.msi"
+        $msiPath = Join-Path $distDir $msiName
+        if (Test-Path $msiPath) {
+            Remove-Item -Force $msiPath
+        }
+        Move-Item -Path $builtMsi.FullName -Destination $msiPath -Force
+
+        $msiSha = (Get-FileHash -Path $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Set-Content -Path "$msiPath.sha256" -Value "$msiSha *$msiName" -Encoding Ascii
+
+        Write-Host "Windows MSI installer: $msiPath ($msiSha)"
+    }
 } finally {
     Pop-Location
 }
