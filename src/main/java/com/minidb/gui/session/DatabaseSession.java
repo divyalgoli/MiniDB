@@ -12,6 +12,8 @@ import com.minidb.tx.Transaction;
 import com.minidb.tx.TransactionManager;
 
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -67,6 +69,27 @@ public final class DatabaseSession implements AutoCloseable {
         Objects.requireNonNull(dbPath, "dbPath must not be null");
         Path normalized = dbPath.toAbsolutePath().normalize();
         return submit(() -> openOnWorker(normalized));
+    }
+
+    /**
+     * Safely creates and initializes a genuinely new database at {@code dbPath} after validating
+     * that neither the target file nor its WAL/lock sidecars already exist.
+     *
+     * @param rollbackActiveTransaction if {@code true}, rolls back any active transaction on the
+     *                                  currently open database before closing it; if {@code false},
+     *                                  refuses while active
+     */
+    public CompletableFuture<CatalogSnapshot.OpenResult> createDatabase(
+            Path dbPath,
+            boolean rollbackActiveTransaction
+    ) {
+        Objects.requireNonNull(dbPath, "dbPath must not be null");
+        Path normalized = dbPath.toAbsolutePath().normalize();
+        return submit(() -> {
+            validateNewDatabaseTarget(normalized);
+            closeCurrentDatabaseOnWorker(rollbackActiveTransaction);
+            return openOnWorker(normalized);
+        });
     }
 
     /**
@@ -265,6 +288,30 @@ public final class DatabaseSession implements AutoCloseable {
             future.completeExceptionally(new IllegalStateException("DatabaseSession is shut down", ex));
         }
         return future;
+    }
+
+    private static void validateNewDatabaseTarget(Path dbPath) throws IOException {
+        Path fileName = dbPath.getFileName();
+        if (fileName == null || fileName.toString().isBlank()) {
+            throw new IllegalArgumentException("Invalid database file path: " + dbPath);
+        }
+        Path parent = dbPath.getParent();
+        if (parent == null || !Files.exists(parent) || !Files.isDirectory(parent)) {
+            throw new IOException("Target directory does not exist: " + parent);
+        }
+        if (Files.exists(dbPath)) {
+            throw new FileAlreadyExistsException(dbPath.toString(), null, "Database file already exists");
+        }
+        Path walPath = com.minidb.tx.LogManager.walPathForDatabase(dbPath);
+        if (Files.exists(walPath)) {
+            throw new FileAlreadyExistsException(
+                    walPath.toString(), null, "Existing WAL file found for target database");
+        }
+        Path lockPath = dbPath.resolveSibling(fileName + ".lock");
+        if (Files.exists(lockPath)) {
+            throw new FileAlreadyExistsException(
+                    lockPath.toString(), null, "Existing lock file found for target database");
+        }
     }
 
     private CatalogSnapshot.OpenResult openOnWorker(Path dbPath) throws IOException {

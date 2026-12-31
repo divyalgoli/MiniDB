@@ -21,6 +21,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
@@ -34,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -608,6 +611,102 @@ class WorkbenchUiTest {
             assertEquals(2, exitPrompts.get());
             assertEquals(1, onExitCallbackCount.get());
             assertTrue(session.isShutdown());
+        }
+    }
+
+    @Test
+    void newDatabaseInitializesExplorerProtectsExistingFilesAndPreservesSwitching() throws Exception {
+        Assumptions.assumeTrue(FX_AVAILABLE.get(), "JavaFX graphics toolkit unavailable");
+
+        Path existingDb = tempDir.resolve("preexisting.db");
+        try (Database seed = Database.open(existingDb)) {
+            seed.execute("CREATE TABLE legacy (id INT NOT NULL);");
+        }
+        Path brandNewDb = tempDir.resolve("studio_created.db");
+        Path invalidParentDb = tempDir.resolve("missing_folder").resolve("bad.db");
+
+        try (DatabaseSession session = new DatabaseSession()) {
+            Stage stage = onFxThread(() -> {
+                Stage s = new Stage();
+                s.setScene(new Scene(new javafx.scene.layout.Pane(), 1000, 700));
+                return s;
+            });
+            MainWindow window = onFxThread(() -> {
+                MainWindow mw = new MainWindow(session, stage);
+                stage.getScene().setRoot(mw);
+                return mw;
+            });
+
+            AtomicInteger errors = new AtomicInteger();
+            onFxThread(() -> {
+                window.setErrorNotifier((title, header, ex) -> errors.incrementAndGet());
+                return null;
+            });
+
+            // 1. Creating a brand-new database updates Explorer, connection badge, path, and SQL capability.
+            CatalogSnapshot.OpenResult created =
+                    onFxThread(() -> window.createDatabaseAsync(brandNewDb)).get(10, TimeUnit.SECONDS);
+            assertNotNull(created);
+            flushFxQueue();
+
+            onFxThread(() -> {
+                assertEquals("Connected", window.getConnectionBadgeText());
+                assertEquals("Path: " + brandNewDb.toAbsolutePath().normalize(), window.getPathStatusText());
+                assertEquals("0 tables", window.getExplorerPane().getCountText());
+                assertNotNull(window.getExplorerPane().getTreeView().getRoot());
+                assertFalse(window.isCloseDisabled());
+                assertFalse(window.getSqlWorksheetPane().isRunDisabled());
+                return null;
+            });
+
+            // Execute DDL inside newly created DB and confirm Explorer refreshes.
+            onFxThread(() -> window.executeSqlAsync("CREATE TABLE notes (id INT NOT NULL, body VARCHAR(40));", false))
+                    .get(10, TimeUnit.SECONDS);
+            flushFxQueue();
+            onFxThread(() -> {
+                assertEquals("1 table", window.getExplorerPane().getCountText());
+                assertEquals("notes", window.getSchemaInspectorPane().getInspectedTableTitle());
+                return null;
+            });
+
+            // 2. Attempting to create over an existing .db file fails safely without replacing current session.
+            CompletionException existsErr = assertThrows(
+                    CompletionException.class,
+                    () -> onFxThread(() -> window.createDatabaseAsync(existingDb)).join()
+            );
+            assertInstanceOf(FileAlreadyExistsException.class, existsErr.getCause());
+            flushFxQueue();
+
+            // 3. Invalid parent path fails safely while keeping current connection intact.
+            CompletionException invalidPathErr = assertThrows(
+                    CompletionException.class,
+                    () -> onFxThread(() -> window.createDatabaseAsync(invalidParentDb)).join()
+            );
+            assertNotNull(invalidPathErr.getCause());
+            flushFxQueue();
+
+            onFxThread(() -> {
+                assertEquals(2, errors.get());
+                assertEquals("Connected", window.getConnectionBadgeText());
+                assertTrue(window.getPathStatusText().endsWith("studio_created.db"));
+                assertEquals("1 table", window.getExplorerPane().getCountText());
+                return null;
+            });
+
+            // 4. Existing open/switch workflow still opens preexisting.db cleanly.
+            CatalogSnapshot.OpenResult switched =
+                    onFxThread(() -> window.openOrSwitchDatabaseAsync(existingDb)).get(10, TimeUnit.SECONDS);
+            assertNotNull(switched);
+            flushFxQueue();
+
+            onFxThread(() -> {
+                assertTrue(window.getPathStatusText().endsWith("preexisting.db"));
+                assertEquals("legacy", window.getSchemaInspectorPane().getInspectedTableTitle());
+                assertEquals("1 table", window.getExplorerPane().getCountText());
+                return null;
+            });
+
+            assertTrue(Files.exists(brandNewDb));
         }
     }
 

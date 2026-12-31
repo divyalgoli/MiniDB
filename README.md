@@ -4,6 +4,7 @@
 
 <p align="left">
   <a href="https://github.com/divyalgoli/MiniDB/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-2E8B57" alt="MiniDB v1.2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Java-27-orange?logo=openjdk" alt="Java 27">
   <img src="https://img.shields.io/badge/JavaFX-27.0.1.1-2F6DB3" alt="JavaFX 27.0.1.1">
   <img src="https://img.shields.io/badge/build-Maven-C71A36?logo=apachemaven" alt="Maven">
@@ -40,6 +41,7 @@ Studio shows the active transaction state and requires an explicit choice when c
 
 ### Studio features
 
+- **Create & Open Databases:** Create a new `.db` file via **File → New Database...** (`Ctrl+N`) without overwriting existing database, WAL, or lock files, or open an existing `.db` via **File → Open Database...** (`Ctrl+O`).
 - **Database Explorer:** Browse tables, columns, and indexes.
 - **Schema Inspector:** Inspect column names, data types, nullability, and index metadata.
 - **SQL Worksheet:** Run selected SQL with `Ctrl+Enter`, or run the full editor as a script with `Ctrl+Shift+Enter`.
@@ -94,16 +96,16 @@ mvn javafx:run
 
 Maven compiles the project, resolves the JavaFX dependencies, and launches `com.minidb.gui.StudioLauncher`.
 
-### Open a database in Studio
+### Create or open a database in Studio
 
 1. Start Studio with `mvn javafx:run`.
-2. Choose **File → Open Database** (or use the Open Database toolbar button).
-3. Select an existing MiniDB `.db` file.
-4. Browse its tables in **Database Explorer** and select a table to inspect its schema.
+2. Choose **File → New Database...** (`Ctrl+N`) or use the **New Database** toolbar button to initialize a new `.db` file in a folder of your choice (outside the application install directory), **or** choose **File → Open Database...** (`Ctrl+O`) to open an existing `.db` file.
+3. Creating a new database checks that no matching `.db`, `.wal`, or `.lock` file already exists and never silently overwrites existing files.
+4. Browse tables in **Database Explorer** and select a table to inspect its schema.
 5. Enter SQL in the **SQL Worksheet** and click **Run**.
 6. View query output in **Results** and execution details in **Execution Messages**.
 
-Studio currently opens existing `.db` files. To initialize a new database file, use the CLI first (see below), then open that file in Studio.
+You can also initialize a database file from the CLI (see below) and later open it in Studio.
 
 ---
 
@@ -268,6 +270,10 @@ MiniDB separates the user interfaces from the database engine. The CLI and Studi
 - [SQL Frontend, Planner, and Execution](docs/sql-execution.md)
 - [B+Tree Indexing and Query Optimizer](docs/btree-and-optimizer.md)
 - [Transactions, WAL, and Crash Recovery](docs/transactions-and-recovery.md)
+
+## License
+
+MiniDB is licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Divyal Goli`).
 
 ## Release
 

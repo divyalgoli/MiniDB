@@ -7,6 +7,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -338,6 +341,91 @@ class DatabaseSessionTest {
 
         try (Database check = Database.open(dbPath)) {
             assertEquals(1, check.listTables().size());
+        }
+    }
+
+    @Test
+    void createDatabaseInitializesFreshDatabaseAndProtectsExistingOrInvalidTargets() throws Exception {
+        Path existingDb = tempDir.resolve("existing.db");
+        try (Database seed = Database.open(existingDb)) {
+            seed.execute("CREATE TABLE keep_me (id INT NOT NULL);");
+        }
+        byte[] originalDbBytes = Files.readAllBytes(existingDb);
+
+        Path walOnlyTarget = tempDir.resolve("wal_only.db");
+        Files.writeString(tempDir.resolve("wal_only.db.wal"), "orphan-wal", StandardCharsets.UTF_8);
+
+        Path lockOnlyTarget = tempDir.resolve("lock_only.db");
+        Files.writeString(tempDir.resolve("lock_only.db.lock"), "", StandardCharsets.UTF_8);
+
+        Path missingDirTarget = tempDir.resolve("no_such_dir").resolve("brand_new.db");
+        Path freshDb = tempDir.resolve("fresh_created.db");
+
+        try (DatabaseSession session = new DatabaseSession()) {
+            // 1. Refuse existing .db without overwriting it.
+            CompletionException existsEx = assertThrows(
+                    CompletionException.class,
+                    () -> session.createDatabase(existingDb, false).join()
+            );
+            assertInstanceOf(FileAlreadyExistsException.class, existsEx.getCause());
+            assertEquals(originalDbBytes.length, Files.readAllBytes(existingDb).length);
+
+            // 2. Refuse orphan .wal or .lock sidecar collisions.
+            CompletionException walEx = assertThrows(
+                    CompletionException.class,
+                    () -> session.createDatabase(walOnlyTarget, false).join()
+            );
+            assertInstanceOf(FileAlreadyExistsException.class, walEx.getCause());
+            assertFalse(Files.exists(walOnlyTarget));
+
+            CompletionException lockEx = assertThrows(
+                    CompletionException.class,
+                    () -> session.createDatabase(lockOnlyTarget, false).join()
+            );
+            assertInstanceOf(FileAlreadyExistsException.class, lockEx.getCause());
+            assertFalse(Files.exists(lockOnlyTarget));
+
+            // 3. Refuse non-existent parent directory cleanly.
+            CompletionException missingDirEx = assertThrows(
+                    CompletionException.class,
+                    () -> session.createDatabase(missingDirTarget, false).join()
+            );
+            assertInstanceOf(IOException.class, missingDirEx.getCause());
+
+            // 4. Create genuinely new database cleanly.
+            CatalogSnapshot.OpenResult created =
+                    session.createDatabase(freshDb, false).get(10, TimeUnit.SECONDS);
+            assertEquals(freshDb.toAbsolutePath().normalize(), created.databasePath());
+            assertTrue(created.catalog().databaseOpen());
+            assertTrue(created.catalog().tables().isEmpty());
+            assertTrue(Files.exists(freshDb));
+            assertTrue(Files.exists(tempDir.resolve("fresh_created.db.wal")));
+
+            session.execute("CREATE TABLE created_tbl (id INT NOT NULL);").get(10, TimeUnit.SECONDS);
+            assertEquals(1, session.refreshMetadata().get(10, TimeUnit.SECONDS).tables().size());
+
+            // 5. While existingDb is unaffected, active TX protects creating another DB unless rolled back.
+            Path secondFresh = tempDir.resolve("second_fresh.db");
+            session.execute("BEGIN;").get(10, TimeUnit.SECONDS);
+            CompletionException activeTxEx = assertThrows(
+                    CompletionException.class,
+                    () -> session.createDatabase(secondFresh, false).join()
+            );
+            assertInstanceOf(IllegalStateException.class, activeTxEx.getCause());
+            assertFalse(Files.exists(secondFresh));
+
+            // Refusing existing target never closes the currently open database either.
+            assertThrows(
+                    CompletionException.class,
+                    () -> session.createDatabase(existingDb, true).join()
+            );
+            assertTrue(session.getTransactionStatus().get(10, TimeUnit.SECONDS).active());
+
+            // With rollback=true, switches safely to secondFresh.
+            CatalogSnapshot.OpenResult createdSecond =
+                    session.createDatabase(secondFresh, true).get(10, TimeUnit.SECONDS);
+            assertEquals(secondFresh.toAbsolutePath().normalize(), createdSecond.databasePath());
+            assertFalse(createdSecond.catalog().transaction().active());
         }
     }
 }
